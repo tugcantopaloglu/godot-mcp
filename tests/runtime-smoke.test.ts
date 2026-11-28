@@ -1,0 +1,114 @@
+import { expect, it } from 'vitest';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+
+function createGame() {
+  const projectPath = mkdtempSync(join(tmpdir(), 'godot-runtime-smoke-'));
+  const sceneName = basename(projectPath);
+  const nodePath = '/root/' + sceneName;
+  const config = [
+    'config_version=5', '[application]', 'run/main_scene="res://main.tscn"',
+    '[debug]', 'file_logging/enable_file_logging=false',
+  ].join('\n') + '\n';
+  writeFileSync(join(projectPath, 'project.godot'), config);
+  writeFileSync(join(projectPath, 'main.tscn'), [
+    '[gd_scene load_steps=2 format=3]',
+    '[ext_resource type="Script" path="res://main.gd" id="1"]',
+    `[node name="${sceneName}" type="Node2D"]`, 'script = ExtResource("1")',
+  ].join('\n'));
+  writeFileSync(join(projectPath, 'main.gd'), [
+    'extends Node2D',
+    '@export var stats: Dictionary = {}',
+    '@export var resource: Resource',
+    'var engine_pid: int = OS.get_process_id()',
+    'func _ready() -> void:',
+    '\tget_tree().create_timer(45.0).timeout.connect(get_tree().quit)',
+  ].join('\n'));
+
+  const client = new Client({ name: 'runtime-smoke', version: '1.0.0' });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [fileURLToPath(new URL('../build/index.js', import.meta.url))],
+    env: { GODOT_PATH: process.env.GODOT_SMOKE_PATH!, GODOT_MCP_ALLOWED_DIRS: projectPath },
+    stderr: 'pipe',
+  });
+  const request = (name: string, args: Record<string, unknown> = {}) =>
+    client.callTool({ name, arguments: args });
+  async function read(name: string, args: Record<string, unknown> = {}) {
+    const result = await request(name, args);
+    expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+    const [item] = result.content;
+    if (item.type !== 'text') throw new Error('Expected a text response from ' + name);
+    return JSON.parse(item.text);
+  }
+
+  async function launch() {
+    await client.connect(transport);
+    const result = await request('run_project', { projectPath, headless: true });
+    expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+    await expect.poll(async () => JSON.stringify((await request('game_get_scene_tree')).content), {
+      timeout: 15000,
+    }).toContain(sceneName);
+    return (await read('game_get_property', { nodePath, property: 'engine_pid' })).value as number;
+  }
+  async function close() {
+    try {
+      await client.close();
+    } finally {
+      rmSync(projectPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+    }
+  }
+  return { nodePath, launch, close, request, read, projectPath, config };
+}
+
+it.skipIf(!process.env.GODOT_SMOKE_PATH)('controls independent headless games through the packaged stdio servers', async () => {
+  const game = createGame();
+  const other = createGame();
+  const { nodePath, request, read, projectPath, config } = game;
+  try {
+    const [pid, otherPid] = await Promise.all([game.launch(), other.launch()]);
+    expect(pid).toBeGreaterThan(0);
+    expect(otherPid).toBeGreaterThan(0);
+    expect(otherPid).not.toBe(pid);
+    expect(await read('game_pause', { paused: true })).toMatchObject({ paused: true });
+    const position = { x: 8, y: 3 };
+    expect(await read('game_set_property', { nodePath, property: 'position', value: position })).toMatchObject({ value: position });
+    expect(await read('game_get_property', { nodePath, property: 'position' })).toMatchObject({ value: position });
+    const stats = { x: 'ışık', y: '夜' };
+    expect(await read('game_set_property', { nodePath, property: 'stats', value: stats })).toMatchObject({ value: stats });
+    expect(await read('game_get_property', { nodePath, property: 'resource' })).toMatchObject({ value: null });
+    for (const name of ['game_get_property', 'game_set_property']) {
+      const result = await request(name, { nodePath, property: 'missing', value: 1 });
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result.content)).toContain('Property not found');
+    }
+    for (const frameType of ['render', 'physics']) {
+      expect(await read('game_wait', { frames: 2, frameType })).toMatchObject({ waited_frames: 2, frame_type: frameType });
+    }
+    const screenshot = await request('game_screenshot');
+    expect(screenshot.isError).toBe(true);
+    expect(JSON.stringify(screenshot.content)).toContain('headless');
+    expect(await read('game_pause', { paused: false })).toMatchObject({ paused: false });
+    const stop = await request('stop_project');
+    expect(stop.isError, JSON.stringify(stop.content)).not.toBe(true);
+    await expect.poll(() => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
+        throw error;
+      }
+    }, { timeout: 5000 }).toBe(false);
+    expect(readFileSync(join(projectPath, 'project.godot'), 'utf8')).toBe(config);
+    expect(await other.read('game_get_property', { nodePath: other.nodePath, property: 'engine_pid' })).toMatchObject({ value: otherPid });
+    const otherStop = await other.request('stop_project');
+    expect(otherStop.isError, JSON.stringify(otherStop.content)).not.toBe(true);
+  } finally {
+    await Promise.all([game.close(), other.close()]);
+  }
+}, 35000);

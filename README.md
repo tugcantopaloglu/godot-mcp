@@ -8,7 +8,7 @@
 [![](https://img.shields.io/badge/TypeScript-3178C6?style=flat&logo=typescript&logoColor=white 'TypeScript')](https://www.typescriptlang.org/)
 [![](https://img.shields.io/badge/License-MIT-red.svg 'MIT License')](https://opensource.org/licenses/MIT)
 
-A comprehensive [Model Context Protocol](https://modelcontextprotocol.io/introduction) (MCP) server that gives AI assistants **full control** over the Godot game engine. **157 tools** spanning networking, 3D/2D rendering, UI controls, audio effects, animation trees, file I/O, runtime code execution, property inspection, scene manipulation, signal management, physics, project creation, and more.
+A comprehensive [Model Context Protocol](https://modelcontextprotocol.io/introduction) (MCP) server that gives AI assistants **full control** over the Godot game engine. **159 tools** spanning networking, 3D/2D rendering, UI controls, audio effects, animation trees, file I/O, runtime code execution, property inspection, scene manipulation, signal management, physics, project creation, and more.
 
 ## Acknowledgments
 
@@ -16,7 +16,7 @@ This project is built upon and extends [godot-mcp](https://github.com/Coding-Sol
 
 ## What's New (Improvements Over Original)
 
-The original godot-mcp provided 20 tools for basic project management and scene creation. This fork extends it to **157 tools** with the following major additions:
+The original godot-mcp provided 20 tools for basic project management and scene creation. This fork extends it to **159 tools** with the following major additions:
 
 ### New in 3.1
 - **`validate_script` autoload resolution** - Script validation now compiles the target through a `SceneTree` at `_initialize()` (after project autoloads are registered) instead of `--check-only` at `_init()`. References to autoload singletons no longer produce false `Identifier not found` errors, while real syntax/type errors are still caught. Verified building a full game whose scripts reference several autoloads.
@@ -215,16 +215,17 @@ The original godot-mcp provided 20 tools for basic project management and scene 
 - **PackedArray serialization** - Proper JSON arrays instead of string fallback
 - **Graceful error handling** - Scene read fallback to raw .tscn text on missing dependencies
 
-## All 157 Tools
+## All 159 Tools
 
-### Project Management (7 tools)
+### Project Management (8 tools)
 | Tool | Description |
 |------|-------------|
 | `launch_editor` | Launch Godot editor for a project |
-| `run_project` | Run a Godot project and capture output |
+| `run_project` | Run a Godot project and capture output, optionally with `headless: true` |
 | `stop_project` | Stop the running project |
 | `get_debug_output` | Get console output and errors |
 | `get_godot_version` | Get installed Godot version |
+| `import_project_assets` | Run a headless Godot editor import and refresh the project cache |
 | `list_projects` | Find Godot projects in a directory |
 | `get_project_info` | Get project metadata |
 
@@ -236,8 +237,8 @@ The original godot-mcp provided 20 tools for basic project management and scene 
 | `load_sprite` | Load a texture into a Sprite2D node |
 | `export_mesh_library` | Export a scene as MeshLibrary |
 | `save_scene` | Save a scene (with optional variant path) |
-| `get_uid` | Get UID for a file (Godot 4.4+) |
-| `update_project_uids` | Resave resources to update UIDs |
+| `get_uid` | Read a resource's UID from its scene or resource header, script sidecar, or import metadata. Returns `exists: false` for files without a UID. |
+| `update_project_uids` | Import the project, verify script and shader UID sidecars, resave scenes, and assign UIDs to text resources that lack them. Returns counts for each operation. |
 
 ### Headless Scene Operations (5 tools)
 | Tool | Description |
@@ -248,12 +249,13 @@ The original godot-mcp provided 20 tools for basic project management and scene 
 | `attach_script` | Attach a GDScript to a scene node |
 | `create_resource` | Create a .tres resource file |
 
-### Project Settings (3 tools)
+### Project Settings and Search (4 tools)
 | Tool | Description |
 |------|-------------|
 | `read_project_settings` | Parse project.godot as JSON |
 | `modify_project_settings` | Change a project setting |
 | `list_project_files` | List/filter project files |
+| `search_project_text` | Find literal text in project source files and return matching lines |
 
 ### Runtime Input (4 tools)
 | Tool | Description |
@@ -313,7 +315,7 @@ The original godot-mcp provided 20 tools for basic project management and scene 
 ### File I/O (4 tools)
 | Tool | Description |
 |------|-------------|
-| `read_file` | Read a text file from a Godot project |
+| `read_file` | Read a text file or a range of lines from a Godot project |
 | `write_file` | Create or overwrite a text file |
 | `delete_file` | Delete a file from a project |
 | `create_directory` | Create a directory inside a project |
@@ -475,7 +477,7 @@ The original godot-mcp provided 20 tools for basic project management and scene 
 
 ## Requirements
 
-- [Godot Engine](https://godotengine.org/download) 4.4 or later (the headless operations script and UID features require 4.4+); tested and working with the latest Godot **4.7**
+- [Godot Engine](https://godotengine.org/download) 4.4 or later. The Windows integration tests cover Godot 4.4.1 and 4.7.1.
 - (Optional) [.NET SDK](https://dotnet.microsoft.com/download) 8.0+ and the Godot .NET (C#) build, only if you use `create_project`'s `dotnet: true` flag or `create_csharp_script`
 - [Node.js](https://nodejs.org/) >= 18.0.0
 - An AI assistant that supports MCP (Claude Code, Cline, Cursor, etc.)
@@ -543,13 +545,13 @@ Create `.cursor/mcp.json` in your project:
 
 ## Runtime Tools Setup
 
-To use the `game_*` runtime tools, your Godot project needs the MCP interaction server autoload. Copy `build/scripts/mcp_interaction_server.gd` to your project and register it as an autoload:
+`run_project` installs the runtime bridge temporarily, so a new project can use the `game_*` tools immediately after the bridge connects. To keep the bridge in the project permanently, register it in Godot:
 
 1. Copy `build/scripts/mcp_interaction_server.gd` to your project's scripts folder
 2. In Godot: **Project > Project Settings > Autoload**
 3. Add the script with the name `McpInteractionServer`
 
-The server listens on `127.0.0.1:9090` and accepts JSON commands over TCP when the game is running.
+When registered manually, the bridge accepts JSON commands over TCP on `127.0.0.1:9090`.
 
 ## Environment Variables
 
@@ -564,7 +566,36 @@ under symbolic links. These checks cover MCP tool arguments. Runtime evaluation
 and generated scripts run with the Godot process account's permissions, so use a
 separate account or container when executing untrusted code.
 
-### Runtime log retention
+### Preparing a fresh checkout
+
+Call `import_project_assets` with the project directory before validating scripts
+that rely on global `class_name` declarations or loading assets that need import.
+It runs Godot's headless editor import and waits for it to finish. Script validation
+suppresses autoload startup callbacks. Godot can still execute static initializers
+during compilation.
+
+### Find and read project code
+
+Call `search_project_text` with a `projectPath` and a literal `query`. Each match
+includes its project-relative path and 1-based line and column. Use `subdirectory`
+and `extensions` to narrow the search, or `caseSensitive: false` to ignore case.
+The default result limit is 50. Set `maxResults` up to 200 and check `truncated`
+before treating the response as exhaustive.
+
+The search skips hidden and generated folders, symlinks, binary content and files
+larger than 2 MiB. The response reports how many oversized files it encountered.
+For example, search for `health_changed` with `extensions: [".gd"]`. To inspect a
+match at line 43, call `read_file` with the returned path, `startLine: 40` and
+`lineCount: 8`. Omitting both line arguments returns the whole file. File tools
+accept project-relative paths and Godot paths such as `res://scripts/player.gd`.
+
+### Running and diagnosing a game
+
+Use `run_project` with `headless: true` to run a game without a window.
+The temporary interaction bridge uses a per-run loopback port, so different
+projects can run under separate MCP servers on the same machine. Projects
+with a manually registered bridge use port 9090. On stop or exit the server
+cleans up the autoload it installed and preserves pre-existing project files.
 
 `game_get_logs` and `game_get_errors` accept optional `cursor` and `limit`
 arguments. The default page size is 200 lines, with a maximum of 500. Responses
@@ -572,7 +603,10 @@ include `nextCursor`, `hasMore` and `dropped`. Pass `nextCursor` back to continu
 from the same position. Calls without a cursor continue from the previous call.
 Each stream retains the newest 2,000 lines, with at most 4,096 characters per line.
 If a cursor predates retained output, `dropped` is true. `get_debug_output` returns
-the retained streams and their starting offsets.
+the retained streams and their starting offsets. After `run_project`, poll
+`get_debug_output` until `interactionConnected` is true before sending game
+commands. If the game exits, `running` becomes false and `exitCode` and
+`signal` record how it stopped. Logs remain available until the next run.
 
 ### Contributor validation
 
@@ -589,11 +623,9 @@ CI runs on Node.js 22 and 24 without publishing packages or deploying services.
 `npm test` builds the server first so executable-entry tests use current code.
 Tests include real MCP requests over the SDK's in-memory transport, filesystem
 boundary checks, symbolic link escapes, project scaffolding, schema validation
-and cursor pagination. Running an actual Godot project remains an integration
-check that requires an installed engine. Set `GODOT_SMOKE_PATH` to the full path
-of its console executable to enable the temporary-project headless smoke test.
-It creates a project, creates and edits a scene, reads it through MCP, and saves
-a second scene. The test removes its temporary files afterward.
+and cursor pagination. Set `GODOT_SMOKE_PATH` to the full path of a Godot 4.4+
+executable to enable the live integration tests. They create temporary projects,
+edit scenes and resources, and run a headless game through the stdio server.
 
 ## Architecture
 
@@ -601,7 +633,7 @@ The server uses two communication channels:
 
 1. **Headless CLI** - For operations that don't need a running game (scene reading, modification, resource creation). Runs Godot with `--headless --script godot_operations.gd <operation> <json_params>`.
 
-2. **TCP Socket** - For runtime interaction with a running game. The `mcp_interaction_server.gd` autoload listens on port 9090 and processes JSON commands sent by the TypeScript MCP server.
+2. **TCP Socket** - The `mcp_interaction_server.gd` autoload receives runtime commands from the TypeScript MCP server over a loopback connection.
 
 ### Source layout
 
@@ -681,4 +713,4 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 ## Credits
 
 - **Original project**: [godot-mcp](https://github.com/Coding-Solo/godot-mcp) by [Solomon Elias (Coding-Solo)](https://github.com/Coding-Solo) - provided the foundational MCP server architecture, headless operations system, and TCP interaction framework
-- **Extended by**: [Tugcan Topaloglu](https://github.com/tugcantopaloglu) - extended to 157 tools covering networking, 3D/2D rendering, UI controls, audio effects, animation trees, file I/O, runtime code execution, node manipulation, signals, project creation, camera control, physics, and comprehensive type conversion
+- **Extended by**: [Tugcan Topaloglu](https://github.com/tugcantopaloglu) - extended to 159 tools covering networking, 3D/2D rendering, UI controls, audio effects, animation trees, file I/O, runtime code execution, node manipulation, signals, project creation, camera control, physics, and comprehensive type conversion

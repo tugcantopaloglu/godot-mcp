@@ -7,7 +7,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 
 const ALL_TOOL_NAMES = [
   'launch_editor', 'run_project', 'get_debug_output', 'stop_project',
-  'get_godot_version', 'list_projects', 'get_project_info', 'create_scene',
+  'get_godot_version', 'import_project_assets', 'list_projects', 'get_project_info', 'create_scene',
   'add_node', 'load_sprite', 'export_mesh_library', 'save_scene',
   'get_uid', 'update_project_uids', 'game_screenshot', 'game_click',
   'game_key_press', 'game_mouse_move', 'game_get_ui', 'game_get_scene_tree',
@@ -15,7 +15,7 @@ const ALL_TOOL_NAMES = [
   'game_get_node_info', 'game_instantiate_scene', 'game_remove_node',
   'game_change_scene', 'game_pause', 'game_performance', 'game_wait',
   'read_scene', 'modify_scene_node', 'remove_scene_node',
-  'read_project_settings', 'modify_project_settings', 'list_project_files',
+  'read_project_settings', 'modify_project_settings', 'list_project_files', 'search_project_text',
   'game_connect_signal', 'game_disconnect_signal', 'game_emit_signal',
   'game_play_animation', 'game_tween_property', 'game_get_nodes_in_group',
   'game_find_nodes_by_class', 'game_reparent_node', 'attach_script',
@@ -71,8 +71,8 @@ beforeAll(() => {
 });
 
 describe('Tool definitions', () => {
-  it('defines exactly 157 tools', () => {
-    expect(ALL_TOOL_NAMES).toHaveLength(157);
+  it('defines exactly 159 tools', () => {
+    expect(ALL_TOOL_NAMES).toHaveLength(159);
   });
 
   it('all tool names are unique', () => {

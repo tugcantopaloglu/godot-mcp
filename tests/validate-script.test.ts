@@ -1,5 +1,67 @@
 import { describe, it, expect } from 'vitest';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { GodotServer } from '../src/index.js';
 import { parseGodotScriptDiagnostics, collectGdPaths } from '../src/utils.js';
+
+it.skipIf(!process.env.GODOT_SMOKE_PATH)('checks autoload types without starting autoloads and reports only target compilation errors', async () => {
+  const projectPath = mkdtempSync(join(tmpdir(), 'godot-validate-'));
+  const config = 'config_version=5\n\n[autoload]\nFirst="*res://service.gd"\nSecond="*res://service.gd"\n';
+  const listeners = process.listeners('SIGINT');
+  const instance: any = new GodotServer({ godotPath: process.env.GODOT_SMOKE_PATH });
+  const added = process.listeners('SIGINT').filter(listener => !listeners.includes(listener));
+  const client = new Client({ name: 'validator-test', version: '1.0.0' });
+  const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
+  try {
+    writeFileSync(join(projectPath, 'project.godot'), config);
+    writeFileSync(join(projectPath, 'service.gd'), [
+      'extends Node', 'var value: int = 1', 'func _init() -> void:',
+      '\tvar marker := FileAccess.open("res://autoload-ran", FileAccess.WRITE)', '\tmarker.store_string("started")',
+    ].join('\n'));
+    writeFileSync(join(projectPath, 'good (script).gd'), [
+      'extends Node', 'func total() -> int:', '\treturn First.value + Second.value',
+      'static func _static_init() -> void:', '\tvar lookup := {}', '\tprint(lookup["missing"])',
+    ].join('\n'));
+    writeFileSync(join(projectPath, 'wrong.gd'),
+      'extends Node\nfunc wrong() -> String:\n\tvar value: String = Second.value\n\treturn value\n');
+    writeFileSync(join(projectPath, 'depends.gd'), 'extends Node\nconst Wrong := preload("res://wrong.gd")\n');
+    writeFileSync(join(projectPath, 'model.gd'), 'class_name ExampleModel\nextends RefCounted\n');
+    writeFileSync(join(projectPath, 'uses_model.gd'), 'extends Node\nvar model := ExampleModel.new()\n');
+    await Promise.all([instance.server.connect(serverTransport), client.connect(clientTransport)]);
+    async function call(name: string, args: Record<string, unknown>) {
+      const result = await client.callTool({ name, arguments: { projectPath, ...args } });
+      expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+      return JSON.parse((result.content as { text: string }[])[0].text);
+    }
+    const good = await call('validate_script', { scriptPath: 'res://good (script).gd' });
+    expect(good).toMatchObject({ valid: true, errors: [] });
+    const version = await client.callTool({ name: 'get_godot_version', arguments: {} });
+    expect(version.isError).not.toBe(true);
+    const [major, minor] = (version.content as { text: string }[])[0].text.split('.').map(Number);
+    if (major > 4 || (major === 4 && minor >= 5)) {
+      writeFileSync(join(projectPath, 'abstract.gd'), '@abstract\nextends Node\n@abstract func execute() -> void\n');
+      const abstract = await call('validate_script', { scriptPath: 'abstract.gd' });
+      expect(abstract).toMatchObject({ valid: true, errors: [] });
+    }
+    const batch = await call('validate_scripts', { scriptPaths: ['wrong.gd', 'res://depends.gd'] });
+    expect(batch).toMatchObject({ fileCount: 2, filesWithErrors: 2, allValid: false });
+    for (const item of batch.results) {
+      expect(item.errors).toContainEqual(expect.objectContaining({ file: 'res://wrong.gd', line: 3 }));
+    }
+    const uncached = await call('validate_script', { scriptPath: 'uses_model.gd' });
+    expect(uncached.hint).toContain('import_project_assets');
+    expect(existsSync(join(projectPath, 'autoload-ran'))).toBe(false);
+    expect(readFileSync(join(projectPath, 'project.godot'), 'utf8')).toBe(config);
+  } finally {
+    await client.close();
+    await instance.server.close();
+    for (const listener of added) process.removeListener('SIGINT', listener);
+    rmSync(projectPath, { recursive: true, force: true });
+  }
+}, 120000);
 
 describe('parseGodotScriptDiagnostics', () => {
   it('returns no diagnostics for empty/clean output', () => {

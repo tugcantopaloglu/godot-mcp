@@ -6,11 +6,11 @@ extends Node
 
 var _server: TCPServer
 var _client: StreamPeerTCP
-var _buffer: String = ""
+var _buffer: PackedByteArray = PackedByteArray()
 var _busy: bool = false
 var _busy_since: float = 0.0
 var _current_id: Variant = null
-const PORT: int = 9090
+const DEFAULT_PORT: int = 9090
 const BUSY_TIMEOUT: float = 120.0
 var _key_map: Dictionary
 var _held_keys: Dictionary = {}
@@ -19,12 +19,19 @@ func _ready() -> void:
 	# Ensure MCP server keeps processing even when game is paused
 	process_mode = Node.PROCESS_MODE_ALWAYS
 	_init_key_map()
+	var port: int = DEFAULT_PORT
+	if OS.has_environment("GODOT_MCP_PORT"):
+		var override: String = OS.get_environment("GODOT_MCP_PORT")
+		if not override.is_valid_int() or override.to_int() < 1 or override.to_int() > 65535:
+			push_error("McpInteractionServer: GODOT_MCP_PORT must be an integer between 1 and 65535")
+			return
+		port = override.to_int()
 	_server = TCPServer.new()
-	var err: int = _server.listen(PORT, "127.0.0.1")
+	var err: int = _server.listen(port, "127.0.0.1")
 	if err != OK:
-		push_error("McpInteractionServer: Failed to listen on port %d, error: %d" % [PORT, err])
+		push_error("McpInteractionServer: Failed to listen on port %d, error: %d" % [port, err])
 		return
-	print("McpInteractionServer: Listening on 127.0.0.1:%d" % PORT)
+	print("McpInteractionServer: Listening on 127.0.0.1:%d" % port)
 
 
 func _process(_delta: float) -> void:
@@ -47,7 +54,7 @@ func _process(_delta: float) -> void:
 			if _client != null:
 				_client.disconnect_from_host()
 			_client = new_client
-			_buffer = ""
+			_buffer.clear()
 			print("McpInteractionServer: Client connected")
 
 	# Read data from client
@@ -59,7 +66,7 @@ func _process(_delta: float) -> void:
 	if status == StreamPeerTCP.STATUS_ERROR or status == StreamPeerTCP.STATUS_NONE:
 		print("McpInteractionServer: Client disconnected")
 		_client = null
-		_buffer = ""
+		_buffer.clear()
 		_busy = false
 		_busy_since = 0.0
 		_current_id = null
@@ -73,15 +80,18 @@ func _process(_delta: float) -> void:
 		var data: Array = _client.get_data(available)
 		if data[0] == OK:
 			var bytes: PackedByteArray = data[1]
-			_buffer += bytes.get_string_from_utf8()
-
-			# Process complete lines (newline-delimited JSON)
-			while _buffer.find("\n") >= 0:
-				var newline_pos: int = _buffer.find("\n")
-				var line: String = _buffer.substr(0, newline_pos).strip_edges()
-				_buffer = _buffer.substr(newline_pos + 1)
-				if line.length() > 0:
+			# A TCP read may end inside a UTF-8 character. Decode only complete lines.
+			var start: int = 0
+			var newline: int = bytes.find(10)
+			while newline >= 0:
+				_buffer.append_array(bytes.slice(start, newline))
+				var line: String = _buffer.get_string_from_utf8().strip_edges()
+				_buffer.clear()
+				if not line.is_empty():
 					_handle_command(line)
+				start = newline + 1
+				newline = bytes.find(10, start)
+			_buffer.append_array(bytes.slice(start))
 
 
 func _handle_command(json_str: String) -> void:
@@ -357,6 +367,9 @@ func _send_response_raw(data: Dictionary) -> void:
 
 # --- Screenshot ---
 func _cmd_screenshot() -> void:
+	if DisplayServer.get_name() == "headless":
+		_send_response({"error": "Screenshots require a rendered viewport. This game is running headless."})
+		return
 	# Wait one frame so the viewport is fully rendered
 	await get_tree().process_frame
 	var image: Image = get_viewport().get_texture().get_image()
@@ -611,6 +624,9 @@ func _cmd_get_property(params: Dictionary) -> void:
 		_send_response({"error": "Node not found: %s" % node_path})
 		return
 
+	if not property in node:
+		_send_response({"error": "Property not found: %s on %s" % [property, node_path]})
+		return
 	var value: Variant = node.get(property)
 	_send_response({"success": true, "value": _variant_to_json(value), "property": property, "node_path": node_path})
 
@@ -628,7 +644,13 @@ func _cmd_set_property(params: Dictionary) -> void:
 		_send_response({"error": "Node not found: %s" % node_path})
 		return
 
-	var raw_value: Variant = params.get("value", null)
+	if not property in node:
+		_send_response({"error": "Property not found: %s on %s" % [property, node_path]})
+		return
+	if not params.has("value"):
+		_send_response({"error": "A value is required to set a property"})
+		return
+	var raw_value: Variant = params["value"]
 	var type_hint: String = params.get("type_hint", "")
 	var value: Variant
 	if type_hint.is_empty():
@@ -993,6 +1015,8 @@ func _json_to_variant_for_property(node: Node, property: String, value: Variant)
 		if prop["name"] == property:
 			var type_id: int = prop.get("type", 0)
 			match type_id:
+				TYPE_DICTIONARY:
+					return value
 				TYPE_VECTOR2:
 					return _json_to_variant(value, "Vector2")
 				TYPE_VECTOR2I:

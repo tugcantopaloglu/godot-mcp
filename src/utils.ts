@@ -9,6 +9,8 @@ export interface OperationParams {
 
 export const PARAMETER_MAPPINGS: Record<string, string> = {
   'project_path': 'projectPath',
+  'case_sensitive': 'caseSensitive',
+  'max_results': 'maxResults',
   'scene_path': 'scenePath',
   'root_node_type': 'rootNodeType',
   'parent_node_path': 'parentNodePath',
@@ -20,6 +22,8 @@ export const PARAMETER_MAPPINGS: Record<string, string> = {
   'mesh_item_names': 'meshItemNames',
   'new_path': 'newPath',
   'file_path': 'filePath',
+  'start_line': 'startLine',
+  'line_count': 'lineCount',
   'directory': 'directory',
   'recursive': 'recursive',
   'scene': 'scene',
@@ -174,7 +178,8 @@ export function normalizeParameters(params: OperationParams): OperationParams {
         normalizedKey = PARAMETER_MAPPINGS[key];
       }
 
-      if (typeof params[key] === 'object' && params[key] !== null && !Array.isArray(params[key])) {
+      // Property names and dictionary keys belong to the game and are case-sensitive.
+      if (key !== 'properties' && key !== 'value' && typeof params[key] === 'object' && params[key] !== null && !Array.isArray(params[key])) {
         result[normalizedKey] = normalizeParameters(params[key] as OperationParams);
       } else {
         result[normalizedKey] = params[key];
@@ -192,7 +197,7 @@ export function convertCamelToSnakeCase(params: OperationParams): OperationParam
     if (Object.prototype.hasOwnProperty.call(params, key)) {
       const snakeKey = REVERSE_PARAMETER_MAPPINGS[key] || key.replace(/[A-Z]/g, letter => `_${letter.toLowerCase()}`);
 
-      if (typeof params[key] === 'object' && params[key] !== null && !Array.isArray(params[key])) {
+      if (key !== 'properties' && key !== 'value' && typeof params[key] === 'object' && params[key] !== null && !Array.isArray(params[key])) {
         result[snakeKey] = convertCamelToSnakeCase(params[key] as OperationParams);
       } else {
         result[snakeKey] = params[key];

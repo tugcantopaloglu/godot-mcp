@@ -1,10 +1,10 @@
-import { existsSync, realpathSync } from 'fs';
+import { lstatSync, realpathSync } from 'fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 
 export function canonicalPath(target: string): string {
   let ancestor = resolve(target);
   const suffix: string[] = [];
-  while (!existsSync(ancestor)) {
+  while (!lstatSync(ancestor, { throwIfNoEntry: false })) {
     const parent = dirname(ancestor);
     if (parent === ancestor) break;
     suffix.unshift(basename(ancestor));
@@ -22,6 +22,10 @@ export function isPathWithinAllowedRoots(target: string, roots: string[]): boole
   return roots.length === 0 || roots.some(root => isPathWithinRoot(target, root));
 }
 
+export function resolveProjectFile(projectPath: string, resourcePath: string): string {
+  return resolve(projectPath, resourcePath.replace(/^res:\/\//, ''));
+}
+
 export function validateToolPaths(args: Record<string, unknown>, roots: string[]): string | null {
   for (const key of ['projectPath', 'directory']) {
     if (args[key] === undefined) continue;
@@ -30,11 +34,12 @@ export function validateToolPaths(args: Record<string, unknown>, roots: string[]
   }
   if (typeof args.projectPath !== 'string') return null;
   const projectPath = args.projectPath;
+  if (!isPathWithinRoot(join(projectPath, 'project.godot'), projectPath)) return 'project.godot is outside the project directory.';
   const keys = ['filePath', 'newPath', 'directoryPath', 'scriptPath', 'resourcePath', 'texturePath', 'scenePath', 'shaderPath', 'translationPath', 'scene', 'subdirectory'];
   for (const key of keys) {
     if (args[key] === undefined || args[key] === '') continue;
     if (typeof args[key] !== 'string') return `Invalid ${key}.`;
-    const target = resolve(projectPath, (args[key] as string).replace(/^res:\/\//, ''));
+    const target = resolveProjectFile(projectPath, args[key] as string);
     if (!isPathWithinRoot(target, projectPath)) return `${key} is outside the project directory.`;
   }
   if (args.outputPath !== undefined) {

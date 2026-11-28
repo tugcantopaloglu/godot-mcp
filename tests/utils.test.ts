@@ -118,6 +118,13 @@ describe('normalizeParameters', () => {
 });
 
 describe('convertCamelToSnakeCase', () => {
+  it('preserves project-defined property and dictionary keys in both directions', () => {
+    const data = { node_path: 4, playerScore: { scene_path: 'value' } };
+    const input = { scene_path: 'main.tscn', properties: { exportedStats: data }, value: data };
+    expect(normalizeParameters(input)).toEqual({ scenePath: 'main.tscn', properties: input.properties, value: data });
+    expect(convertCamelToSnakeCase(normalizeParameters(input))).toEqual(input);
+  });
+
   it('converts known camelCase keys to snake_case', () => {
     const result = convertCamelToSnakeCase({ projectPath: '/foo', scenePath: 'bar.tscn' });
     expect(result).toEqual({ project_path: '/foo', scene_path: 'bar.tscn' });

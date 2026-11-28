@@ -9,10 +9,14 @@
 
 import { fileURLToPath } from 'url';
 import { join, dirname, basename, normalize, resolve, relative } from 'path';
-import { existsSync, readdirSync, readFileSync, writeFileSync, copyFileSync, unlinkSync, mkdirSync, renameSync, realpathSync } from 'fs';
-import { spawn, execFile } from 'child_process';
+import { existsSync, readdirSync, readFileSync, writeFileSync, copyFileSync, constants, lstatSync, statSync, unlinkSync, mkdirSync, renameSync, realpathSync, openSync, closeSync } from 'fs';
+import { randomUUID } from 'crypto';
+import { spawn, execFile, type ChildProcessWithoutNullStreams } from 'child_process';
+import { once } from 'events';
+import type { Readable } from 'stream';
+import { setTimeout as delay } from 'timers/promises';
 import { promisify } from 'util';
-import { createConnection, Socket } from 'net';
+import { createConnection, createServer, Socket } from 'net';
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -22,8 +26,11 @@ import {
   ListToolsRequestSchema,
   McpError,
 } from '@modelcontextprotocol/sdk/types.js';
-import { isPathWithinAllowedRoots, validateToolPaths } from './security.js';
+import { isPathWithinAllowedRoots, isPathWithinRoot, resolveProjectFile, validateToolPaths } from './security.js';
 import { appendBoundedLines, readLogPage } from './logs.js';
+import { addInputEvent, configSections, exportPresets, reindexPresets, writeConfigFile } from './project-config.js';
+import { readFileText } from './file-lines.js';
+import { searchProjectText, SOURCE_EXTENSIONS } from './project-search.js';
 
 import {
   PARAMETER_MAPPINGS,
@@ -45,7 +52,6 @@ import {
 
 // Check if debug mode is enabled
 const DEBUG_MODE: boolean = process.env.DEBUG === 'true';
-const GODOT_DEBUG_MODE: boolean = true; // Always use GODOT DEBUG MODE
 
 const ALLOWED_PROJECT_ROOTS: string[] = (process.env.GODOT_MCP_ALLOWED_DIRS || '')
   .split(process.platform === 'win32' ? /[;,]/ : /[:,]/)
@@ -58,6 +64,7 @@ const execFileAsync = promisify(execFile);
 // Derive __filename and __dirname in ESM
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
+const packageVersion: string = JSON.parse(readFileSync(join(__dirname, '..', 'package.json'), 'utf8')).version;
 
 function isCliEntry(entryPath: string | undefined): boolean {
   try {
@@ -70,12 +77,49 @@ function isCliEntry(entryPath: string | undefined): boolean {
 /**
  * Interface representing a running Godot process
  */
-interface GodotProcess {
-  process: any;
+interface GodotOutput {
   output: string[];
   errors: string[];
   outputOffset: number;
   errorOffset: number;
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+}
+
+interface GodotProcess extends GodotOutput {
+  process: ChildProcessWithoutNullStreams;
+  closed: Promise<void>;
+  connectionAbort: AbortController;
+  port: number;
+  cleanupError?: Error;
+}
+
+async function availableInteractionPort(preferred: number): Promise<number> {
+  const probe = createServer();
+  await new Promise<void>((resolve, reject) => {
+    probe.once('error', reject);
+    probe.listen(preferred, '127.0.0.1', resolve);
+  });
+  const address = probe.address();
+  await new Promise<void>((resolve, reject) => {
+    probe.close(error => error ? reject(error) : resolve());
+  });
+  if (!address || typeof address === 'string') throw new Error('Could not allocate a loopback interaction port.');
+  return address.port;
+}
+
+function captureProcessLines(stream: Readable, append: (lines: string[]) => void): void {
+  let partial = '';
+  stream.setEncoding('utf8');
+  stream.on('data', (chunk: string) => {
+    const parts = chunk.split('\n');
+    parts[0] = partial + parts[0];
+    partial = parts.pop()!.slice(0, 4097);
+    if (parts.length) append(parts.map(line => line.replace(/\r$/, '')));
+  });
+  stream.once('end', () => {
+    if (partial.length) append([partial.replace(/\r$/, '')]);
+  });
 }
 
 /**
@@ -96,8 +140,46 @@ interface GameConnection {
   connected: boolean;
   responseBuffer: string;
   pendingRequests: Map<number, (value: any) => void>;
-  projectPath: string | null;
-  interactionServerInjectedByUs: boolean;
+}
+
+interface InteractionAutoload {
+  projectPath: string;
+  projectFile: string;
+  script: string;
+  setting: string;
+  original: string;
+  installed: string;
+  addedSection: boolean;
+}
+
+function findAutoloadSection(config: string) {
+  let section: { header: number; body: number; end: number } | undefined;
+  for (const match of config.matchAll(/^[\t \uFEFF]*\[([^\]\r\n]+)\][\t ]*(?:;[^\r\n]*)?(?:\r?\n|$)/gm)) {
+    if (section) {
+      section.end = match.index!;
+      break;
+    }
+    if (match[1] === 'autoload') {
+      section = { header: match.index!, body: match.index! + match[0].length, end: config.length };
+    }
+  }
+  return section;
+}
+
+function replaceProjectConfig(file: string, content: string, previous: string): void {
+  const temporary = join(dirname(file), `.mcp-${randomUUID()}.tmp`);
+  const fd = openSync(temporary, 'wx', statSync(file).mode);
+  try {
+    try {
+      writeFileSync(fd, content, 'utf8');
+    } finally {
+      closeSync(fd);
+    }
+    if (readFileSync(file, 'utf8') !== previous) throw new Error('project.godot changed while updating its autoload.');
+    renameSync(temporary, file);
+  } finally {
+    if (existsSync(temporary)) unlinkSync(temporary);
+  }
 }
 
 /**
@@ -106,20 +188,26 @@ interface GameConnection {
 export class GodotServer {
   private server: Server;
   private activeProcess: GodotProcess | null = null;
+  private lastOutput: GodotOutput | null = null;
+  private projectChange: Promise<void> = Promise.resolve();
+  private shuttingDown = false;
   private godotPath: string | null = null;
+  private readonly activeImports = new Map<string, ReturnType<GodotServer['runProjectImport']>>();
   private operationsScriptPath: string;
   private interactionScriptPath: string;
   private validateScriptPath: string;
   private validatedPaths: Map<string, boolean> = new Map();
+  private uidUpdates = new Map<string, Promise<string>>();
   private strictPathValidation: boolean = false;
+  private readonly debugMode: boolean;
+  private readonly godotDebugMode: boolean;
   private gameConnection: GameConnection = {
     socket: null,
     connected: false,
     responseBuffer: '',
     pendingRequests: new Map(),
-    projectPath: null,
-    interactionServerInjectedByUs: false,
   };
+  private interactionAutoload: InteractionAutoload | null = null;
   private nextRequestId: number = 1;
   private lastErrorIndex: number = 0;
   private lastLogIndex: number = 0;
@@ -128,16 +216,10 @@ export class GodotServer {
 
   constructor(config?: GodotServerConfig) {
     // Apply configuration if provided
-    let debugMode = DEBUG_MODE;
-    let godotDebugMode = GODOT_DEBUG_MODE;
+    this.debugMode = config?.debugMode ?? DEBUG_MODE;
+    this.godotDebugMode = config?.godotDebugMode ?? this.debugMode;
 
     if (config) {
-      if (config.debugMode !== undefined) {
-        debugMode = config.debugMode;
-      }
-      if (config.godotDebugMode !== undefined) {
-        godotDebugMode = config.godotDebugMode;
-      }
       if (config.strictPathValidation !== undefined) {
         this.strictPathValidation = config.strictPathValidation;
       }
@@ -160,13 +242,13 @@ export class GodotServer {
     this.operationsScriptPath = join(__dirname, 'scripts', 'godot_operations.gd');
     this.interactionScriptPath = join(__dirname, 'scripts', 'mcp_interaction_server.gd');
     this.validateScriptPath = join(__dirname, 'scripts', 'validate_script.gd');
-    if (debugMode) console.error(`[DEBUG] Operations script path: ${this.operationsScriptPath}`);
+    this.logDebug(`Operations script path: ${this.operationsScriptPath}`);
 
     // Initialize the MCP server
     this.server = new Server(
       {
         name: 'godot-mcp',
-        version: '0.1.0',
+        version: packageVersion,
       },
       {
         capabilities: {
@@ -180,12 +262,6 @@ export class GodotServer {
 
     // Error handling
     this.server.onerror = (error) => console.error('[MCP Error]', error);
-
-    // Cleanup on exit
-    process.on('SIGINT', async () => {
-      await this.cleanup();
-      process.exit(0);
-    });
   }
 
   /**
@@ -193,7 +269,7 @@ export class GodotServer {
    * Using stderr instead of stdout to avoid interfering with JSON-RPC communication
    */
   private logDebug(message: string): void {
-    if (DEBUG_MODE) {
+    if (this.debugMode) {
       console.error(`[DEBUG] ${message}`);
     }
   }
@@ -367,109 +443,111 @@ export class GodotServer {
    * Inject the interaction server script into the Godot project
    */
   private injectInteractionServer(projectPath: string): void {
-    const projectFile = join(projectPath, 'project.godot');
-    const destScript = join(projectPath, 'mcp_interaction_server.gd');
+    const projectFile = realpathSync(join(projectPath, 'project.godot'));
+    if (!isPathWithinRoot(projectFile, projectPath)) throw new Error('project.godot is outside the project directory.');
+    const original = readFileSync(projectFile, 'utf8');
+    const section = findAutoloadSection(original);
+    if (section && /^[ \t]*McpInteractionServer[ \t]*=/m.test(original.slice(section.body, section.end))) return;
 
-    const existingContent = readFileSync(projectFile, 'utf8');
-    if (existingContent.includes(this.AUTOLOAD_NAME)) {
-      this.gameConnection.interactionServerInjectedByUs = false;
-      if (!existsSync(destScript)) {
-        copyFileSync(this.interactionScriptPath, destScript);
-        this.logDebug(`Autoload present but script missing; restored ${destScript}`);
-      } else {
-        this.logDebug('Interaction server autoload and script already present; leaving project untouched');
-      }
-      return;
+    let script = join(realpathSync(projectPath), 'mcp_interaction_server.gd');
+    if (lstatSync(script, { throwIfNoEntry: false }) || lstatSync(script + '.uid', { throwIfNoEntry: false })) {
+      script = join(dirname(script), 'mcp_interaction_server_' + randomUUID() + '.gd');
     }
+    const setting = this.AUTOLOAD_NAME + '="*res://' + basename(script) + '"';
+    const newline = original.includes('\r\n') ? '\r\n' : '\n';
+    const at = section?.body ?? original.length;
+    const prefix = original.slice(0, at);
+    const separator = prefix && !prefix.endsWith('\n') ? newline : '';
+    const installed = prefix + separator + (section ? '' : '[autoload]' + newline) +
+      setting + newline + original.slice(at);
 
-    this.gameConnection.interactionServerInjectedByUs = true;
-
-    copyFileSync(this.interactionScriptPath, destScript);
-    this.logDebug(`Copied interaction server script to ${destScript}`);
-
-    let content = existingContent;
-
-    const autoloadLine = `${this.AUTOLOAD_NAME}="*res://mcp_interaction_server.gd"`;
-
-    if (content.includes('[autoload]')) {
-      // Add after existing [autoload] section header
-      content = content.replace('[autoload]', `[autoload]\n\n${autoloadLine}`);
-    } else {
-      // Add new [autoload] section at end
-      content += `\n[autoload]\n\n${autoloadLine}\n`;
+    copyFileSync(this.interactionScriptPath, script, constants.COPYFILE_EXCL);
+    try {
+      replaceProjectConfig(projectFile, installed, original);
+    } catch (error) {
+      unlinkSync(script);
+      throw error;
     }
-
-    writeFileSync(projectFile, content, 'utf8');
-    this.logDebug(`Injected ${this.AUTOLOAD_NAME} autoload into project.godot`);
+    this.interactionAutoload = { projectPath: resolve(projectPath), projectFile, script, setting, original, installed, addedSection: !section };
   }
 
-  /**
-   * Remove the interaction server script and autoload from the project
-   */
   private removeInteractionServer(projectPath: string): void {
-    if (!this.gameConnection.interactionServerInjectedByUs) {
-      this.logDebug('Interaction server was user-managed; skipping cleanup');
-      return;
-    }
-    this.gameConnection.interactionServerInjectedByUs = false;
-
-    const projectFile = join(projectPath, 'project.godot');
-    const destScript = join(projectPath, 'mcp_interaction_server.gd');
-
-    // Remove autoload line from project.godot
+    const injection = this.interactionAutoload;
+    if (!injection || injection.projectPath !== resolve(projectPath)) return;
+    const { projectFile, script, setting } = injection;
+    let config = '';
     if (existsSync(projectFile)) {
-      let content = readFileSync(projectFile, 'utf8');
-      // Remove the autoload line (and any surrounding blank line)
-      const autoloadLine = `${this.AUTOLOAD_NAME}="*res://mcp_interaction_server.gd"`;
-      content = content.replace(new RegExp(`\\n?${autoloadLine.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\n?`), '\n');
-      writeFileSync(projectFile, content, 'utf8');
-      this.logDebug('Removed interaction server autoload from project.godot');
+      if (!isPathWithinRoot(projectFile, projectPath)) throw new Error('project.godot moved outside the project directory.');
+      const current = readFileSync(projectFile, 'utf8');
+      config = current;
+      if (current === injection.installed) {
+        config = injection.original;
+      } else {
+        const section = findAutoloadSection(current);
+        if (section) {
+          const body = current.slice(section.body, section.end);
+          const lines = body.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+          const index = lines.findIndex(line => line.trim() === setting);
+          if (index >= 0) {
+            lines.splice(index, 1);
+            const remaining = lines.join('');
+            const cut = injection.addedSection && !remaining.trim() ? section.header : section.body;
+            config = current.slice(0, cut) + remaining + current.slice(section.end);
+          }
+        }
+      }
+      if (config !== current) replaceProjectConfig(projectFile, config, current);
     }
 
-    // Delete the script file
-    if (existsSync(destScript)) {
-      unlinkSync(destScript);
-      this.logDebug('Deleted interaction server script from project');
+    if (isPathWithinRoot(script, projectPath) && lstatSync(script, { throwIfNoEntry: false })?.isFile() &&
+        readFileSync(script).equals(readFileSync(this.interactionScriptPath))) {
+      const uidFile = script + '.uid';
+      const uidStat = lstatSync(uidFile, { throwIfNoEntry: false });
+      const uid = uidStat?.isFile() && uidStat.size < 128 ? readFileSync(uidFile, 'utf8').trim() : '';
+      const validUid = /^uid:\/\/[a-z0-9]+$/.test(uid);
+      if (!config.includes('res://' + basename(script)) && !(validUid && config.includes(uid))) {
+        if (validUid) unlinkSync(uidFile);
+        unlinkSync(script);
+      }
     }
-
-    // Also clean up the .uid file if Godot created one
-    const uidFile = destScript + '.uid';
-    if (existsSync(uidFile)) {
-      unlinkSync(uidFile);
-      this.logDebug('Deleted interaction server .uid file');
-    }
+    this.interactionAutoload = null;
   }
 
   /**
    * Connect to the game's TCP interaction server with retries
    */
-  private async connectToGame(projectPath: string): Promise<void> {
-    this.gameConnection.projectPath = projectPath;
-
-    // Initial delay to let the game start up
-    await new Promise(resolve => setTimeout(resolve, 2000));
+  private async connectToGame(run: GodotProcess): Promise<void> {
+    const { signal } = run.connectionAbort;
+    await delay(2000, undefined, { signal, ref: false });
 
     const maxAttempts = 10;
     const retryDelay = 500;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      if (!this.activeProcess) {
+      if (this.activeProcess !== run || signal.aborted) {
         this.logDebug('Game process no longer running, aborting connection');
         return;
       }
 
       try {
         await new Promise<void>((resolve, reject) => {
-          const socket = createConnection({ host: '127.0.0.1', port: this.INTERACTION_PORT }, () => {
+          const socket = createConnection({ host: '127.0.0.1', port: run.port, signal }, () => {
+            if (this.activeProcess !== run || signal.aborted) {
+              socket.destroy();
+              resolve();
+              return;
+            }
             this.gameConnection.socket = socket;
             this.gameConnection.connected = true;
             this.gameConnection.responseBuffer = '';
             this.gameConnection.pendingRequests.clear();
             this.logDebug(`Connected to game interaction server (attempt ${attempt})`);
-            console.error(`[SERVER] Connected to game interaction server on port ${this.INTERACTION_PORT}`);
+            console.error(`[SERVER] Connected to game interaction server on port ${run.port}`);
 
-            socket.on('data', (data: Buffer) => {
-              this.gameConnection.responseBuffer += data.toString();
+            socket.setEncoding('utf8');
+            socket.on('data', (data: string) => {
+              if (this.gameConnection.socket !== socket) return;
+              this.gameConnection.responseBuffer += data;
               // Process complete lines
               while (this.gameConnection.responseBuffer.includes('\n')) {
                 const newlinePos = this.gameConnection.responseBuffer.indexOf('\n');
@@ -487,6 +565,7 @@ export class GodotServer {
             });
 
             socket.on('close', () => {
+              if (this.gameConnection.socket !== socket) return;
               this.logDebug('Game interaction connection closed');
               this.gameConnection.connected = false;
               this.gameConnection.socket = null;
@@ -509,7 +588,7 @@ export class GodotServer {
         return;
       } catch (err) {
         this.logDebug(`Connection attempt ${attempt}/${maxAttempts} failed, retrying in ${retryDelay}ms...`);
-        await new Promise(resolve => setTimeout(resolve, retryDelay));
+        if (attempt < maxAttempts) await delay(retryDelay, undefined, { signal, ref: false });
       }
     }
 
@@ -582,18 +661,44 @@ export class GodotServer {
    * Clean up resources when shutting down
    */
   private async cleanup() {
-    this.logDebug('Cleaning up resources');
+    this.shuttingDown = true;
+    try {
+      await this.withProjectChange(async () => {
+        if (this.activeProcess) await this.terminateProject(this.activeProcess);
+        if (this.interactionAutoload) this.removeInteractionServer(this.interactionAutoload.projectPath);
+      });
+    } finally {
+      await this.server.close();
+    }
+  }
+
+  private withProjectChange<T>(change: () => Promise<T>): Promise<T> {
+    const result = this.projectChange.then(change);
+    this.projectChange = result.then(() => {}, () => {});
+    return result;
+  }
+
+  private async terminateProject(run: GodotProcess): Promise<void> {
+    run.connectionAbort.abort();
     this.disconnectFromGame();
-    if (this.gameConnection.projectPath) {
-      this.removeInteractionServer(this.gameConnection.projectPath);
-      this.gameConnection.projectPath = null;
+    const child = run.process;
+    const running = () => child.exitCode === null && child.signalCode === null;
+    if (running()) child.kill();
+
+    const force = setTimeout(() => {
+      if (running()) child.kill('SIGKILL');
+    }, 3000);
+    let deadline: NodeJS.Timeout | undefined;
+    try {
+      const timeout = new Promise<never>((_, reject) => {
+        deadline = setTimeout(() => reject(new Error('Timed out waiting for the Godot process to close.')), 8000);
+      });
+      await Promise.race([run.closed, timeout]);
+      if (run.cleanupError) throw run.cleanupError;
+    } finally {
+      clearTimeout(force);
+      clearTimeout(deadline);
     }
-    if (this.activeProcess) {
-      this.logDebug('Killing active Godot process');
-      this.activeProcess.process.kill();
-      this.activeProcess = null;
-    }
-    await this.server.close();
   }
 
   private async gameCommand(
@@ -629,8 +734,7 @@ export class GodotServer {
     if (!existsSync(projectFile)) return createErrorResponse(`Not a valid Godot project: ${projectPath}`);
 
     try {
-      const { stdout, stderr } = await this.executeOperation(operation, params, projectPath);
-      if (stderr && stderr.includes('Failed to')) return createErrorResponse(`${operation} failed: ${stderr}`);
+      const { stdout } = await this.executeOperation(operation, params, projectPath);
       return { content: [{ type: 'text', text: `${operation} succeeded.\n\nOutput: ${stdout}` }] };
     } catch (error: any) {
       return createErrorResponse(`${operation} failed: ${error?.message || 'Unknown error'}`);
@@ -673,6 +777,7 @@ export class GodotServer {
       // Using execFile with argument arrays avoids shell interpretation entirely
       const args = [
         '--headless',
+        ...(operation === 'resave_resources' ? ['--editor'] : []),
         '--path',
         projectPath,  // Safe: passed as argument, not interpolated into shell command
         '--script',
@@ -682,25 +787,26 @@ export class GodotServer {
       ];
 
       
-      if (GODOT_DEBUG_MODE) {
+      if (this.godotDebugMode) {
         args.push('--debug-godot');
       }
 
       this.logDebug(`Executing: ${this.godotPath} ${args.join(' ')}`);
 
-      const { stdout, stderr } = await execFileAsync(this.godotPath!, args);
-
-      return { stdout: stdout ?? '', stderr: stderr ?? '' };
+      const { stdout, stderr } = await execFileAsync(this.engineExecutable(), args, {
+        windowsHide: true,
+        timeout: 120_000,
+        maxBuffer: 8 * 1024 * 1024,
+      });
+      if (/^SCRIPT ERROR:/m.test(stderr)) throw new Error(stderr.trim());
+      return { stdout, stderr };
     } catch (error: unknown) {
-      // If execFileAsync throws, it still contains stdout/stderr
-      if (error instanceof Error && 'stdout' in error && 'stderr' in error) {
-        const execError = error as Error & { stdout: string; stderr: string };
-        return {
-          stdout: execError.stdout ?? '',
-          stderr: execError.stderr ?? '',
-        };
+      if (error instanceof Error && 'code' in error) {
+        const failure = error as Error & { code: unknown; signal?: string; killed?: boolean; stderr?: string };
+        const reason = failure.killed ? 'was terminated' : `failed (${failure.signal || failure.code})`;
+        const diagnostic = failure.stderr?.trim();
+        throw new Error(`Godot ${reason}${diagnostic ? ': ' + diagnostic : '.'}`);
       }
-
       throw error;
     }
   }
@@ -858,13 +964,17 @@ export class GodotServer {
                 type: 'string',
                 description: 'Optional: Specific scene to run',
               },
+              headless: {
+                type: 'boolean',
+                description: 'Run without a display or audio output (default false)',
+              },
             },
             required: ['projectPath'],
           },
         },
         {
           name: 'get_debug_output',
-          description: 'Get the current debug output and errors',
+          description: 'Get output, errors and exit status for the latest project run',
           inputSchema: {
             type: 'object',
             properties: {},
@@ -1472,6 +1582,33 @@ export class GodotServer {
           },
         },
         {
+          name: 'import_project_assets',
+          description: 'Import assets and refresh the global script class cache in headless Godot',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: { type: 'string', description: 'Path to the Godot project directory' },
+            },
+            required: ['projectPath'],
+          },
+        },
+        {
+          name: 'search_project_text',
+          description: 'Find literal text in Godot source and return paths, lines, columns, and excerpts',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: { type: 'string', description: 'Path to the Godot project directory' },
+              query: { type: 'string', minLength: 1, maxLength: 256, description: 'Literal text to find on a single line' },
+              subdirectory: { type: 'string', description: 'Optional project-relative folder, such as scripts or res://scenes' },
+              extensions: { type: 'array', items: { type: 'string', enum: SOURCE_EXTENSIONS }, minItems: 1, description: 'Optional subset of the supported text file extensions' },
+              caseSensitive: { type: 'boolean', default: true, description: 'Match letter case exactly' },
+              maxResults: { type: 'integer', minimum: 1, maximum: 200, default: 50, description: 'Maximum number of matching lines to return' },
+            },
+            required: ['projectPath', 'query'],
+          },
+        },
+        {
           name: 'list_project_files',
           description: 'List project files, optionally filtered by extension',
           inputSchema: {
@@ -1631,12 +1768,14 @@ export class GodotServer {
         // File I/O tools
         {
           name: 'read_file',
-          description: 'Read a text file from a Godot project',
+          description: 'Read a project text file or line range with its original line endings',
           inputSchema: {
             type: 'object',
             properties: {
               projectPath: { type: 'string', description: 'Godot project path' },
-              filePath: { type: 'string', description: 'File path relative to project root' },
+              filePath: { type: 'string', description: 'Project-relative file path or res:// path' },
+              startLine: { type: 'integer', minimum: 1, description: 'First line to return, starting at 1 (default: 1)' },
+              lineCount: { type: 'integer', minimum: 1, description: 'Maximum number of lines to return (default: through end of file)' },
             },
             required: ['projectPath', 'filePath'],
           },
@@ -1648,7 +1787,7 @@ export class GodotServer {
             type: 'object',
             properties: {
               projectPath: { type: 'string', description: 'Godot project path' },
-              filePath: { type: 'string', description: 'File path relative to project root' },
+              filePath: { type: 'string', description: 'Project-relative file path or res:// path' },
               content: { type: 'string', description: 'File content to write' },
             },
             required: ['projectPath', 'filePath', 'content'],
@@ -1661,7 +1800,7 @@ export class GodotServer {
             type: 'object',
             properties: {
               projectPath: { type: 'string', description: 'Godot project path' },
-              filePath: { type: 'string', description: 'File path relative to project root' },
+              filePath: { type: 'string', description: 'Project-relative file path or res:// path' },
             },
             required: ['projectPath', 'filePath'],
           },
@@ -1673,7 +1812,7 @@ export class GodotServer {
             type: 'object',
             properties: {
               projectPath: { type: 'string', description: 'Godot project path' },
-              directoryPath: { type: 'string', description: 'Directory path relative to project root' },
+              directoryPath: { type: 'string', description: 'Project-relative directory path or res:// path' },
             },
             required: ['projectPath', 'directoryPath'],
           },
@@ -2878,8 +3017,8 @@ export class GodotServer {
             type: 'object',
             properties: {
               projectPath: { type: 'string', description: 'Godot project path' },
-              filePath: { type: 'string', description: 'Current file path (relative to project)' },
-              newPath: { type: 'string', description: 'New file path (relative to project)' },
+              filePath: { type: 'string', description: 'Current project-relative file path or res:// path' },
+              newPath: { type: 'string', description: 'Destination project-relative file path or res:// path' },
             },
             required: ['projectPath', 'filePath', 'newPath'],
           },
@@ -3405,6 +3544,10 @@ export class GodotServer {
           return await this.handleModifyProjectSettings(request.params.arguments);
         case 'list_project_files':
           return await this.handleListProjectFiles(request.params.arguments);
+        case 'search_project_text':
+          return await this.handleSearchProjectText(request.params.arguments);
+        case 'import_project_assets':
+          return await this.handleImportProjectAssets(request.params.arguments);
         // New runtime signal/animation/group tools
         case 'game_connect_signal':
           return await this.handleGameConnectSignal(request.params.arguments);
@@ -3675,7 +3818,7 @@ export class GodotServer {
    */
   private async handleLaunchEditor(args: any) {
     // Normalize parameters to camelCase
-    args = normalizeParameters(args);
+    args = normalizeParameters(args || {});
     
     if (!args.projectPath) {
       return createErrorResponse(
@@ -3709,13 +3852,12 @@ export class GodotServer {
       }
 
       this.logDebug(`Launching Godot editor for project: ${args.projectPath}`);
-      const process = spawn(this.godotPath, ['-e', '--path', args.projectPath], {
-        stdio: 'pipe',
+      const editor = spawn(this.godotPath, ['-e', '--path', args.projectPath], {
+        stdio: 'ignore',
+        detached: true,
       });
-
-      process.on('error', (err: Error) => {
-        console.error('Failed to start Godot editor:', err);
-      });
+      await once(editor, 'spawn');
+      editor.unref();
 
       return {
         content: [
@@ -3738,126 +3880,125 @@ export class GodotServer {
    * @param args Tool arguments
    */
   private async handleRunProject(args: any) {
-    // Normalize parameters to camelCase
-    args = normalizeParameters(args);
-    
-    if (!args.projectPath) {
-      return createErrorResponse(
-        'Project path is required'
-      );
-    }
+    return this.withProjectChange(() => this.startProject(normalizeParameters(args || {})));
+  }
 
-    if (!validatePath(args.projectPath)) {
-      return createErrorResponse(
-        'Invalid project path'
-      );
-    }
-
+  private async startProject(args: any) {
+    if (this.shuttingDown) return createErrorResponse('The server is shutting down.');
+    if (!args.projectPath || !validatePath(args.projectPath)) return createErrorResponse('Invalid project path.');
     if (!isPathWithinAllowedRoots(args.projectPath, ALLOWED_PROJECT_ROOTS)) {
-      return createErrorResponse(
-        `Project path is outside the allowed roots (GODOT_MCP_ALLOWED_DIRS): ${args.projectPath}`
-      );
+      return createErrorResponse('Project path is outside the allowed roots (GODOT_MCP_ALLOWED_DIRS).');
+    }
+    if (!existsSync(join(args.projectPath, 'project.godot'))) {
+      return createErrorResponse('Not a valid Godot project: ' + args.projectPath);
+    }
+    if (args.headless !== undefined && typeof args.headless !== 'boolean') {
+      return createErrorResponse('headless must be a boolean.');
+    }
+
+    const cmdArgs = ['-d', '--path', args.projectPath];
+    if (args.headless) cmdArgs.push('--headless');
+    if (args.scene) {
+      if (!validatePath(args.scene)) return createErrorResponse('Invalid scene path.');
+      cmdArgs.push(resolve(args.projectPath, args.scene.replace(/^res:\/\//, '')));
     }
 
     try {
-      // Check if the project directory exists and contains a project.godot file
-      const projectFile = join(args.projectPath, 'project.godot');
-      if (!existsSync(projectFile)) {
-        return createErrorResponse(
-          `Not a valid Godot project: ${args.projectPath}`
-        );
-      }
+      if (!this.godotPath) await this.detectGodotPath();
+      if (!this.godotPath) return createErrorResponse('Could not find a valid Godot executable path.');
+      if (this.activeProcess) await this.terminateProject(this.activeProcess);
+      if (this.interactionAutoload) this.removeInteractionServer(this.interactionAutoload.projectPath);
 
-      // Kill any existing process
-      if (this.activeProcess) {
-        this.logDebug('Killing existing Godot process before starting a new one');
-        this.disconnectFromGame();
-        if (this.gameConnection.projectPath) {
-          this.removeInteractionServer(this.gameConnection.projectPath);
-        }
-        this.activeProcess.process.kill();
-      }
-
-      // Inject interaction server before launching
       this.injectInteractionServer(args.projectPath);
-
-      const cmdArgs = ['-d', '--path', args.projectPath];
-      if (args.scene && validatePath(args.scene)) {
-        this.logDebug(`Adding scene parameter: ${args.scene}`);
-        cmdArgs.push(args.scene);
+      let port: number;
+      try {
+        port = await availableInteractionPort(this.interactionAutoload ? 0 : this.INTERACTION_PORT);
+        const child = spawn(this.engineExecutable(), cmdArgs, {
+          stdio: 'pipe',
+          env: { ...process.env, GODOT_MCP_PORT: String(port) },
+        });
+        const run = this.trackProject(child, args.projectPath, port);
+        try {
+          await once(child, 'spawn');
+        } catch (error) {
+          await run.closed;
+          throw error;
+        }
+        this.connectToGame(run).catch(error => {
+          if (!run.connectionAbort.signal.aborted) this.logDebug('Game connection failed: ' + error);
+        });
+      } catch (error) {
+        this.removeInteractionServer(args.projectPath);
+        throw error;
       }
-
-      this.logDebug(`Running Godot project: ${args.projectPath}`);
-      const process = spawn(this.godotPath!, cmdArgs, { stdio: 'pipe' });
-      const output: string[] = [];
-      const errors: string[] = [];
-      const activeProcess: GodotProcess = { process, output, errors, outputOffset: 0, errorOffset: 0 };
-      this.lastLogIndex = 0;
-      this.lastErrorIndex = 0;
-
-      process.stdout?.on('data', (data: Buffer) => {
-        const lines = data.toString().split('\n');
-        activeProcess.outputOffset += appendBoundedLines(output, lines);
-        lines.forEach((line: string) => {
-          if (line.trim()) this.logDebug(`[Godot stdout] ${line}`);
-        });
-      });
-
-      process.stderr?.on('data', (data: Buffer) => {
-        const lines = data.toString().split('\n');
-        activeProcess.errorOffset += appendBoundedLines(errors, lines);
-        lines.forEach((line: string) => {
-          if (line.trim()) this.logDebug(`[Godot stderr] ${line}`);
-        });
-      });
-
-      process.on('exit', (code: number | null) => {
-        this.logDebug(`Godot process exited with code ${code}`);
-        this.disconnectFromGame();
-        if (this.gameConnection.projectPath) {
-          this.removeInteractionServer(this.gameConnection.projectPath);
-          this.gameConnection.projectPath = null;
-        }
-        if (this.activeProcess && this.activeProcess.process === process) {
-          this.activeProcess = null;
-        }
-      });
-
-      process.on('error', (err: Error) => {
-        console.error('Failed to start Godot process:', err);
-        if (this.activeProcess && this.activeProcess.process === process) {
-          this.activeProcess = null;
-        }
-      });
-
-      this.activeProcess = activeProcess;
-
-      // Start async TCP connection to the interaction server (fire-and-forget)
-      this.connectToGame(args.projectPath).catch(err => {
-        this.logDebug(`Failed to connect to game interaction server: ${err}`);
-      });
-
-      return {
-        content: [
-          {
-            type: 'text',
-            text: `Godot project started in debug mode. Use get_debug_output to see output. Game interaction server connecting on port ${this.INTERACTION_PORT}...`,
-          },
-        ],
-      };
-    } catch (error: unknown) {
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-      return createErrorResponse(
-        `Failed to run Godot project: ${errorMessage}`
-      );
+      const message = `Godot project started in debug mode. Use get_debug_output to see output. Game interaction server connecting on port ${port}...`;
+      return { content: [{ type: 'text', text: message }] };
+    } catch (error) {
+      return createErrorResponse('Failed to run Godot project: ' + (error instanceof Error ? error.message : String(error)));
     }
+  }
+
+  private engineExecutable(): string {
+    const executable = this.godotPath!;
+    if (process.platform === 'win32' && /_console\.exe$/i.test(executable)) {
+      // Godot's Windows console wrapper starts a separate engine process.
+      const target = realpathSync(executable);
+      const engine = target.replace(/_console\.exe$/i, '.exe');
+      if (existsSync(engine)) return engine;
+    }
+    return executable;
+  }
+
+  private trackProject(child: ChildProcessWithoutNullStreams, projectPath: string, port: number): GodotProcess {
+    const run: GodotProcess = {
+      process: child, port, output: [], errors: [], outputOffset: 0, errorOffset: 0,
+      exitCode: null, signal: null, connectionAbort: new AbortController(),
+      closed: new Promise<void>(resolveClosed => {
+        child.once('close', (code, signal) => {
+          run.exitCode = code;
+          run.signal = signal;
+          if (this.activeProcess === run) {
+            run.connectionAbort.abort();
+            this.disconnectFromGame();
+            this.activeProcess = null;
+            const { output, errors, outputOffset, errorOffset, exitCode } = run;
+            this.lastOutput = { output, errors, outputOffset, errorOffset, exitCode, signal };
+            try {
+              this.removeInteractionServer(projectPath);
+            } catch (error) {
+              run.cleanupError = error instanceof Error ? error : new Error(String(error));
+              console.error('[SERVER] Failed to restore Godot project:', run.cleanupError.message);
+            }
+          }
+          resolveClosed();
+        });
+      }),
+    };
+    this.activeProcess = run;
+    this.lastOutput = null;
+    this.lastLogIndex = 0;
+    this.lastErrorIndex = 0;
+
+    captureProcessLines(child.stdout, lines => {
+      run.outputOffset += appendBoundedLines(run.output, lines);
+      if (DEBUG_MODE) lines.forEach(line => this.logDebug('[Godot stdout] ' + line));
+    });
+    captureProcessLines(child.stderr, lines => {
+      run.errorOffset += appendBoundedLines(run.errors, lines);
+      if (DEBUG_MODE) lines.forEach(line => this.logDebug('[Godot stderr] ' + line));
+    });
+    child.on('error', error => {
+      run.errorOffset += appendBoundedLines(run.errors, [error.message]);
+    });
+    return run;
   }
 
   /**
    * Handle the get_debug_output tool
    */
   private async handleGetDebugOutput() {
-    if (!this.activeProcess) {
+    const run = this.activeProcess ?? this.lastOutput;
+    if (!run) {
       return createErrorResponse(
         'No active Godot process.'
       );
@@ -3869,10 +4010,14 @@ export class GodotServer {
           type: 'text',
           text: JSON.stringify(
             {
-              output: this.activeProcess.output,
-              errors: this.activeProcess.errors,
-              outputOffset: this.activeProcess.outputOffset,
-              errorOffset: this.activeProcess.errorOffset,
+              output: run.output,
+              errors: run.errors,
+              outputOffset: run.outputOffset,
+              errorOffset: run.errorOffset,
+              running: !!this.activeProcess,
+              interactionConnected: !!this.activeProcess && this.gameConnection.connected,
+              exitCode: run.exitCode,
+              signal: run.signal,
             },
             null,
             2
@@ -3886,43 +4031,23 @@ export class GodotServer {
    * Handle the stop_project tool
    */
   private async handleStopProject() {
-    if (!this.activeProcess) {
-      return createErrorResponse(
-        'No active Godot process to stop.'
-      );
-    }
-
-    this.logDebug('Stopping active Godot process');
-    this.disconnectFromGame();
-    this.activeProcess.process.kill();
-    const output = this.activeProcess.output;
-    const errors = this.activeProcess.errors;
-    this.activeProcess = null;
-    this.lastErrorIndex = 0;
-    this.lastLogIndex = 0;
-
-    // Remove injected interaction server
-    if (this.gameConnection.projectPath) {
-      this.removeInteractionServer(this.gameConnection.projectPath);
-      this.gameConnection.projectPath = null;
-    }
-
-    return {
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify(
-            {
-              message: 'Godot project stopped',
-              finalOutput: output,
-              finalErrors: errors,
-            },
-            null,
-            2
-          ),
-        },
-      ],
-    };
+    return this.withProjectChange(async () => {
+      const run = this.activeProcess;
+      if (!run) return createErrorResponse('No active Godot process to stop.');
+      try {
+        await this.terminateProject(run);
+        const result = {
+          message: 'Godot project stopped',
+          finalOutput: run.output,
+          finalErrors: run.errors,
+          exitCode: run.exitCode,
+          signal: run.signal,
+        };
+        return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      } catch (error) {
+        return createErrorResponse('Failed to stop Godot project: ' + (error instanceof Error ? error.message : String(error)));
+      }
+    });
   }
 
   /**
@@ -4186,13 +4311,8 @@ export class GodotServer {
       };
 
       // Execute the operation
-      const { stdout, stderr } = await this.executeOperation('create_scene', params, args.projectPath);
+      const { stdout } = await this.executeOperation('create_scene', params, args.projectPath);
 
-      if (stderr && stderr.includes('Failed to')) {
-        return createErrorResponse(
-          `Failed to create scene: ${stderr}`
-        );
-      }
 
       return {
         content: [
@@ -4238,7 +4358,7 @@ export class GodotServer {
       }
 
       // Check if the scene file exists
-      const scenePath = join(args.projectPath, args.scenePath);
+      const scenePath = resolveProjectFile(args.projectPath, args.scenePath);
       if (!existsSync(scenePath)) {
         return createErrorResponse(
           `Scene file does not exist: ${args.scenePath}`
@@ -4262,13 +4382,8 @@ export class GodotServer {
       }
 
       // Execute the operation
-      const { stdout, stderr } = await this.executeOperation('add_node', params, args.projectPath);
+      const { stdout } = await this.executeOperation('add_node', params, args.projectPath);
 
-      if (stderr && stderr.includes('Failed to')) {
-        return createErrorResponse(
-          `Failed to add node: ${stderr}`
-        );
-      }
 
       return {
         content: [
@@ -4319,7 +4434,7 @@ export class GodotServer {
       }
 
       // Check if the scene file exists
-      const scenePath = join(args.projectPath, args.scenePath);
+      const scenePath = resolveProjectFile(args.projectPath, args.scenePath);
       if (!existsSync(scenePath)) {
         return createErrorResponse(
           `Scene file does not exist: ${args.scenePath}`
@@ -4327,7 +4442,7 @@ export class GodotServer {
       }
 
       // Check if the texture file exists
-      const texturePath = join(args.projectPath, args.texturePath);
+      const texturePath = resolveProjectFile(args.projectPath, args.texturePath);
       if (!existsSync(texturePath)) {
         return createErrorResponse(
           `Texture file does not exist: ${args.texturePath}`
@@ -4342,13 +4457,8 @@ export class GodotServer {
       };
 
       // Execute the operation
-      const { stdout, stderr } = await this.executeOperation('load_sprite', params, args.projectPath);
+      const { stdout } = await this.executeOperation('load_sprite', params, args.projectPath);
 
-      if (stderr && stderr.includes('Failed to')) {
-        return createErrorResponse(
-          `Failed to load sprite: ${stderr}`
-        );
-      }
 
       return {
         content: [
@@ -4398,7 +4508,7 @@ export class GodotServer {
       }
 
       // Check if the scene file exists
-      const scenePath = join(args.projectPath, args.scenePath);
+      const scenePath = resolveProjectFile(args.projectPath, args.scenePath);
       if (!existsSync(scenePath)) {
         return createErrorResponse(
           `Scene file does not exist: ${args.scenePath}`
@@ -4417,13 +4527,8 @@ export class GodotServer {
       }
 
       // Execute the operation
-      const { stdout, stderr } = await this.executeOperation('export_mesh_library', params, args.projectPath);
+      const { stdout } = await this.executeOperation('export_mesh_library', params, args.projectPath);
 
-      if (stderr && stderr.includes('Failed to')) {
-        return createErrorResponse(
-          `Failed to export mesh library: ${stderr}`
-        );
-      }
 
       return {
         content: [
@@ -4476,7 +4581,7 @@ export class GodotServer {
       }
 
       // Check if the scene file exists
-      const scenePath = join(args.projectPath, args.scenePath);
+      const scenePath = resolveProjectFile(args.projectPath, args.scenePath);
       if (!existsSync(scenePath)) {
         return createErrorResponse(
           `Scene file does not exist: ${args.scenePath}`
@@ -4494,13 +4599,8 @@ export class GodotServer {
       }
 
       // Execute the operation
-      const { stdout, stderr } = await this.executeOperation('save_scene', params, args.projectPath);
+      const { stdout } = await this.executeOperation('save_scene', params, args.projectPath);
 
-      if (stderr && stderr.includes('Failed to')) {
-        return createErrorResponse(
-          `Failed to save scene: ${stderr}`
-        );
-      }
 
       const savePath = args.newPath || args.scenePath;
       return {
@@ -4557,7 +4657,7 @@ export class GodotServer {
       }
 
       // Check if the file exists
-      const filePath = join(args.projectPath, args.filePath);
+      const filePath = resolveProjectFile(args.projectPath, args.filePath);
       if (!existsSync(filePath)) {
         return createErrorResponse(
           `File does not exist: ${args.filePath}`
@@ -4574,28 +4674,9 @@ export class GodotServer {
         );
       }
 
-      // Prepare parameters for the operation (already in camelCase)
-      const params = {
-        filePath: args.filePath,
-      };
-
-      // Execute the operation
-      const { stdout, stderr } = await this.executeOperation('get_uid', params, args.projectPath);
-
-      if (stderr && stderr.includes('Failed to')) {
-        return createErrorResponse(
-          `Failed to get UID: ${stderr}`
-        );
-      }
-
-      return {
-        content: [
-          {
-            type: 'text',
-            text: `UID for ${args.filePath}: ${stdout.trim()}`,
-          },
-        ],
-      };
+      const resourcePath = relative(args.projectPath, filePath).replace(/\\/g, '/');
+      const { stdout } = await this.executeOperation('get_uid', { filePath: resourcePath }, args.projectPath);
+      return { content: [{ type: 'text', text: this.readUidResult(stdout) }] };
     } catch (error: any) {
       return createErrorResponse(
         `Failed to get UID: ${error?.message || 'Unknown error'}`
@@ -4751,7 +4832,7 @@ export class GodotServer {
       return createErrorResponse(`Not a valid Godot project: ${args.projectPath}`);
     }
 
-    const scenePath = join(args.projectPath, args.scenePath);
+    const scenePath = resolveProjectFile(args.projectPath, args.scenePath);
     if (!existsSync(scenePath)) {
       return createErrorResponse(`Scene file does not exist: ${args.scenePath}`);
     }
@@ -4833,30 +4914,11 @@ export class GodotServer {
 
     try {
       const content = readFileSync(projectFile, 'utf8');
-      const sections: Record<string, Record<string, string>> = {};
-      let currentSection = '';
-
-      for (const line of content.split('\n')) {
-        const trimmed = line.trim();
-        if (trimmed === '' || trimmed.startsWith(';')) continue;
-
-        // Section header
-        const sectionMatch = trimmed.match(/^\[(.+)\]$/);
-        if (sectionMatch) {
-          currentSection = sectionMatch[1];
-          if (!sections[currentSection]) {
-            sections[currentSection] = {};
-          }
-          continue;
-        }
-
-        // Key=value pair
-        const kvMatch = trimmed.match(/^([^=]+)=(.*)$/);
-        if (kvMatch && currentSection) {
-          const key = kvMatch[1].trim();
-          const value = kvMatch[2].trim();
-          sections[currentSection][key] = value;
-        }
+      const sections: Record<string, Record<string, string>> = Object.create(null);
+      for (const section of configSections(content)) {
+        if (!section.name) continue;
+        const values = sections[section.name] ??= Object.create(null);
+        for (const [key, setting] of section.settings) values[key] = setting.value;
       }
 
       return {
@@ -4886,37 +4948,25 @@ export class GodotServer {
     }
 
     try {
-      let content = readFileSync(projectFile, 'utf8');
-      const sectionHeader = `[${args.section}]`;
-      const keyLine = `${args.key}=${args.value}`;
-
-      // Check if section exists
-      const sectionIdx = content.indexOf(sectionHeader);
-      if (sectionIdx !== -1) {
-        // Section exists - look for existing key
-        const sectionEnd = content.indexOf('\n[', sectionIdx + sectionHeader.length);
-        const sectionContent = sectionEnd !== -1
-          ? content.substring(sectionIdx, sectionEnd)
-          : content.substring(sectionIdx);
-
-        // Try to find and replace existing key
-        const keyPattern = new RegExp(`^${args.key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*=.*$`, 'm');
-        if (keyPattern.test(sectionContent)) {
-          // Replace existing key
-          const newSectionContent = sectionContent.replace(keyPattern, keyLine);
-          content = content.substring(0, sectionIdx) + newSectionContent +
-            (sectionEnd !== -1 ? content.substring(sectionEnd) : '');
-        } else {
-          // Add key to existing section
-          const insertPos = sectionIdx + sectionHeader.length;
-          content = content.substring(0, insertPos) + '\n' + keyLine + content.substring(insertPos);
-        }
+      if (typeof args.section !== 'string' || /[\]\r\n]/.test(args.section) || typeof args.key !== 'string')
+        return createErrorResponse('Invalid section or key.');
+      const content = readFileSync(projectFile, 'utf8');
+      const sections = configSections(content).filter(section => section.name === args.section).reverse();
+      const setting = sections.find(section => section.settings.has(args.key))?.settings.get(args.key);
+      let updated: string;
+      if (setting) {
+        updated = content.slice(0, setting.valueStart) + args.value + content.slice(setting.valueStart + setting.value.length);
       } else {
-        // Add new section at end
-        content += `\n\n${sectionHeader}\n\n${keyLine}\n`;
+        const eol = content.includes('\r\n') ? '\r\n' : '\n';
+        const key = /^[\w./-]+$/.test(args.key) ? args.key : JSON.stringify(args.key);
+        const section = sections[0];
+        const insertAt = section?.end ?? content.length;
+        const prefix = content.slice(0, insertAt);
+        const separator = prefix && !prefix.endsWith('\n') ? eol : '';
+        const header = section ? '' : `${eol}[${args.section}]${eol}${eol}`;
+        updated = prefix + separator + header + `${key}=${args.value}${eol}` + content.slice(insertAt);
       }
-
-      writeFileSync(projectFile, content, 'utf8');
+      if (updated !== content) writeConfigFile(projectFile, updated);
       return {
         content: [{ type: 'text', text: `Setting updated: [${args.section}] ${args.key}=${args.value}` }],
       };
@@ -4983,6 +5033,75 @@ export class GodotServer {
       };
     } catch (error: any) {
       return createErrorResponse(`Failed to list project files: ${error?.message || 'Unknown error'}`);
+    }
+  }
+
+  private async handleImportProjectAssets(args: any) {
+    const { projectPath } = normalizeParameters(args || {});
+    if (typeof projectPath !== 'string' || !validatePath(projectPath)) return createErrorResponse('Invalid projectPath.');
+    try {
+      if (!statSync(join(projectPath, 'project.godot'), { throwIfNoEntry: false })?.isFile())
+        return createErrorResponse(`Not a valid Godot project: ${projectPath}`);
+      if (!this.godotPath) await this.detectGodotPath();
+      if (!this.godotPath) return createErrorResponse('Could not find a valid Godot executable path.');
+      const result = await this.importProjectAssets(projectPath);
+      return { content: [{ type: 'text', text: JSON.stringify(result) }], isError: result.error !== null };
+    } catch (error) {
+      return createErrorResponse(`Failed to start Godot import: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private importProjectAssets(projectPath: string) {
+    const path = realpathSync(projectPath);
+    let pending = this.activeImports.get(path);
+    if (!pending) {
+      pending = this.runProjectImport(path).finally(() => this.activeImports.delete(path));
+      this.activeImports.set(path, pending);
+    }
+    return pending;
+  }
+
+  private async runProjectImport(projectPath: string) {
+    const child = spawn(this.engineExecutable(), ['--headless', '--quiet', '--path', projectPath, '--import'], {
+      stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout: 120_000, killSignal: 'SIGKILL',
+    });
+    const output = { stdout: '', stderr: '' };
+    let outputTruncated = false;
+    let engineError = false;
+    // An offline Windows certificate store can log this even on successful imports.
+    const unrelatedError = 'ERROR: Failed to read the root certificate store.';
+    function hasImportError(text: string, final: boolean) {
+      for (const match of text.matchAll(/^(?:SCRIPT )?ERROR:[^\r\n]*/gm)) {
+        const line = match[0].trimEnd();
+        if (line === unrelatedError) continue;
+        const incomplete = !final && match.index + match[0].length === text.length;
+        if (!incomplete || !unrelatedError.startsWith(line)) return true;
+      }
+      return false;
+    }
+    for (const stream of ['stdout', 'stderr'] as const) {
+      child[stream].setEncoding('utf8').on('data', (chunk: string) => {
+        const combined = output[stream] + chunk;
+        if (stream === 'stderr' && hasImportError(combined, false)) engineError = true;
+        if (combined.length > 8192) outputTruncated = true;
+        output[stream] = combined.slice(-8192);
+      });
+    }
+    const [exitCode, signal] = await once(child, 'close') as [number | null, NodeJS.Signals | null];
+    let error: string | null = null;
+    if (child.killed) error = 'Godot import timed out after 120 seconds.';
+    else if (signal) error = `Godot import terminated by ${signal}.`;
+    else if (exitCode !== 0) error = `Godot import exited with code ${exitCode}.`;
+    else if (engineError || hasImportError(output.stderr, true)) error = 'Godot reported errors during import.';
+    return { exitCode, signal, ...output, outputTruncated, error };
+  }
+
+  private async handleSearchProjectText(args: any) {
+    try {
+      const result = await searchProjectText(normalizeParameters(args || {}));
+      return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+    } catch (error) {
+      return createErrorResponse(`Failed to search project text: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
@@ -5080,14 +5199,18 @@ export class GodotServer {
       return createErrorResponse('projectPath and filePath are required.');
     if (!validatePath(args.projectPath) || !validatePath(args.filePath))
       return createErrorResponse('Invalid path.');
+    for (const key of ['startLine', 'lineCount']) {
+      if (args[key] !== undefined && (!Number.isSafeInteger(args[key]) || args[key] < 1))
+        return createErrorResponse(`${key} must be a positive safe integer.`);
+    }
     const projectFile = join(args.projectPath, 'project.godot');
     if (!existsSync(projectFile))
       return createErrorResponse(`Not a valid Godot project: ${args.projectPath}`);
-    const fullPath = join(args.projectPath, args.filePath);
+    const fullPath = resolveProjectFile(args.projectPath, args.filePath);
     if (!existsSync(fullPath))
       return createErrorResponse(`File does not exist: ${args.filePath}`);
     try {
-      const content = readFileSync(fullPath, 'utf8');
+      const content = await readFileText(fullPath, args.startLine, args.lineCount);
       return { content: [{ type: 'text', text: content }] };
     } catch (error: any) {
       return createErrorResponse(`Failed to read file: ${error?.message || 'Unknown error'}`);
@@ -5104,7 +5227,7 @@ export class GodotServer {
     if (!existsSync(projectFile))
       return createErrorResponse(`Not a valid Godot project: ${args.projectPath}`);
     try {
-      const fullPath = join(args.projectPath, args.filePath);
+      const fullPath = resolveProjectFile(args.projectPath, args.filePath);
       const parentDir = dirname(fullPath);
       if (!existsSync(parentDir)) {
         mkdirSync(parentDir, { recursive: true });
@@ -5125,7 +5248,7 @@ export class GodotServer {
     const projectFile = join(args.projectPath, 'project.godot');
     if (!existsSync(projectFile))
       return createErrorResponse(`Not a valid Godot project: ${args.projectPath}`);
-    const fullPath = join(args.projectPath, args.filePath);
+    const fullPath = resolveProjectFile(args.projectPath, args.filePath);
     if (!existsSync(fullPath))
       return createErrorResponse(`File does not exist: ${args.filePath}`);
     try {
@@ -5146,7 +5269,7 @@ export class GodotServer {
     if (!existsSync(projectFile))
       return createErrorResponse(`Not a valid Godot project: ${args.projectPath}`);
     try {
-      const fullPath = join(args.projectPath, args.directoryPath);
+      const fullPath = resolveProjectFile(args.projectPath, args.directoryPath);
       mkdirSync(fullPath, { recursive: true });
       return { content: [{ type: 'text', text: `Directory created: ${args.directoryPath}` }] };
     } catch (error: any) {
@@ -5157,10 +5280,11 @@ export class GodotServer {
   // --- Error/Log capture handlers ---
 
   private async handleGameGetErrors(args: any = {}) {
-    if (!this.activeProcess)
+    const run = this.activeProcess ?? this.lastOutput;
+    if (!run)
       return createErrorResponse('No active Godot process. Use run_project first.');
     try {
-      const { lines: errors, ...page } = readLogPage(this.activeProcess.errors, this.activeProcess.errorOffset, args.cursor ?? this.lastErrorIndex, args.limit ?? 200);
+      const { lines: errors, ...page } = readLogPage(run.errors, run.errorOffset, args.cursor ?? this.lastErrorIndex, args.limit ?? 200);
       this.lastErrorIndex = page.nextCursor;
       return { content: [{ type: 'text', text: JSON.stringify({ count: errors.length, errors, ...page }, null, 2) }] };
     } catch (error: unknown) {
@@ -5169,10 +5293,11 @@ export class GodotServer {
   }
 
   private async handleGameGetLogs(args: any = {}) {
-    if (!this.activeProcess)
+    const run = this.activeProcess ?? this.lastOutput;
+    if (!run)
       return createErrorResponse('No active Godot process. Use run_project first.');
     try {
-      const { lines: logs, ...page } = readLogPage(this.activeProcess.output, this.activeProcess.outputOffset, args.cursor ?? this.lastLogIndex, args.limit ?? 200);
+      const { lines: logs, ...page } = readLogPage(run.output, run.outputOffset, args.cursor ?? this.lastLogIndex, args.limit ?? 200);
       this.lastLogIndex = page.nextCursor;
       return { content: [{ type: 'text', text: JSON.stringify({ count: logs.length, logs, ...page }, null, 2) }] };
     } catch (error: unknown) {
@@ -5370,95 +5495,62 @@ export class GodotServer {
     if (!existsSync(projectFile))
       return createErrorResponse(`Not a valid Godot project: ${args.projectPath}`);
     try {
-      let content = readFileSync(projectFile, 'utf8');
+      if (!isPathWithinRoot(projectFile, args.projectPath))
+        return createErrorResponse('project.godot is outside the project directory.');
+      const content = readFileSync(projectFile, 'utf8');
+      const input = configSections(content).find(section => section.name === 'input');
       if (args.action === 'list') {
-        const actions: Record<string, string> = {};
-        const inputMatch = content.match(/\[input\]([\s\S]*?)(?=\n\[|$)/);
-        if (inputMatch) {
-          for (const line of inputMatch[1].split('\n')) {
-            const kv = line.trim().match(/^([^=]+)=(.*)$/);
-            if (kv) actions[kv[1].trim()] = kv[2].trim();
-          }
-        }
+        const actions = Object.fromEntries(Array.from(input?.settings ?? [], ([name, setting]) => [name, setting.value]));
         return { content: [{ type: 'text', text: JSON.stringify(actions, null, 2) }] };
-      } else if (args.action === 'add') {
-        if (!args.actionName)
-          return createErrorResponse('actionName is required for add action.');
-        const deadzone = args.deadzone !== undefined ? args.deadzone : 0.5;
-        const escapedName = args.actionName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        let newEventObj = '';
-        let scancode = 0;
-        if (args.key) {
-          scancode = this.keyNameToScancode(args.key);
-          newEventObj = `Object(InputEventKey,"resource_local_to_scene":false,"resource_name":"","device":-1,"window_id":0,"alt_pressed":false,"shift_pressed":false,"ctrl_pressed":false,"meta_pressed":false,"pressed":false,"keycode":0,"physical_keycode":${scancode},"key_label":0,"unicode":0,"location":0,"echo":false,"script":null)`;
-        }
-
-        // Look for an existing top-level entry for this action so we can merge
-        // the new event into it instead of appending a duplicate `actionname=` line.
-        const existingActionPattern = new RegExp(`^${escapedName}\\s*=\\s*\\{[\\s\\S]*?\\}\\s*$`, 'm');
-        const existingMatch = content.match(existingActionPattern);
-
-        if (existingMatch) {
-          const block = existingMatch[0];
-          const deadzoneMatch = block.match(/"deadzone"\s*:\s*([\d.eE+-]+)/);
-          const existingDeadzone = deadzoneMatch ? deadzoneMatch[1] : String(deadzone);
-          const eventsMatch = block.match(/"events"\s*:\s*\[([\s\S]*)\]\s*\}\s*$/);
-          const existingEvents = eventsMatch ? eventsMatch[1] : '';
-          let mergedEvents = existingEvents;
-          if (newEventObj) {
-            const dupPattern = new RegExp(`"physical_keycode"\\s*:\\s*${scancode}\\b`);
-            if (!dupPattern.test(existingEvents)) {
-              mergedEvents = existingEvents.trim().length > 0
-                ? `${existingEvents}, ${newEventObj}`
-                : newEventObj;
-            }
-          }
-          const newBlock = mergedEvents.trim().length > 0
-            ? `${args.actionName}={"deadzone": ${existingDeadzone}, "events": [${mergedEvents}]}`
-            : `${args.actionName}={"deadzone": ${existingDeadzone}}`;
-          content = content.replace(existingActionPattern, newBlock);
-          writeFileSync(projectFile, content, 'utf8');
-          return { content: [{ type: 'text', text: `Input action "${args.actionName}" updated (event merged into existing action).` }] };
-        }
-
-        const events = newEventObj ? `, "events": [${newEventObj}]` : '';
-        const inputLine = `${args.actionName}={"deadzone": ${deadzone}${events}}`;
-        if (content.includes('[input]')) {
-          content = content.replace('[input]', `[input]\n\n${inputLine}`);
-        } else {
-          content += `\n[input]\n\n${inputLine}\n`;
-        }
-        writeFileSync(projectFile, content, 'utf8');
-        return { content: [{ type: 'text', text: `Input action "${args.actionName}" added.` }] };
-      } else if (args.action === 'remove') {
-        if (!args.actionName)
-          return createErrorResponse('actionName is required for remove action.');
-        const pattern = new RegExp(`\\n?${args.actionName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*=.*\\n?`, 'g');
-        content = content.replace(pattern, '\n');
-        writeFileSync(projectFile, content, 'utf8');
+      }
+      if (!['add', 'remove'].includes(args.action))
+        return createErrorResponse('Invalid action. Use "list", "add", or "remove".');
+      if (typeof args.actionName !== 'string' || !args.actionName)
+        return createErrorResponse(`actionName is required for ${args.action} action.`);
+      const setting = input?.settings.get(args.actionName);
+      if (args.action === 'remove') {
+        if (setting) writeConfigFile(projectFile, content.slice(0, setting.start) + content.slice(setting.end));
         return { content: [{ type: 'text', text: `Input action "${args.actionName}" removed.` }] };
       }
-      return createErrorResponse('Invalid action. Use "list", "add", or "remove".');
+      const keycode = args.key ? this.keyNameToScancode(args.key) : 0;
+      if (args.key && !keycode) return createErrorResponse(`Unknown input key: ${args.key}`);
+      const event = keycode ? `Object(InputEventKey,"device":-1,"physical_keycode":${keycode})` : '';
+      if (setting) {
+        const value = addInputEvent(setting.value, event, keycode);
+        if (value !== setting.value) {
+          writeConfigFile(projectFile, content.slice(0, setting.valueStart) + value +
+            content.slice(setting.valueStart + setting.value.length));
+        }
+        return { content: [{ type: 'text', text: `Input action "${args.actionName}" updated.` }] };
+      }
+      const deadzone = args.deadzone ?? 0.5;
+      if (!Number.isFinite(deadzone) || deadzone < 0 || deadzone > 1)
+        return createErrorResponse('deadzone must be a number from 0 to 1.');
+      const name = /^[\w./-]+$/.test(args.actionName) ? args.actionName : JSON.stringify(args.actionName);
+      const eol = content.includes('\r\n') ? '\r\n' : '\n';
+      const line = `${name}={"deadzone": ${deadzone}, "events": [${event}]}`;
+      const insertAt = input?.end ?? content.length;
+      const prefix = content.slice(0, insertAt);
+      const append = (prefix.endsWith('\n') ? '' : eol) + (input ? '' : eol + '[input]' + eol + eol);
+      writeConfigFile(projectFile, prefix + append + line + eol + content.slice(insertAt));
+      return { content: [{ type: 'text', text: `Input action "${args.actionName}" added.` }] };
     } catch (error: any) {
       return createErrorResponse(`Failed to manage input map: ${error?.message || 'Unknown error'}`);
     }
   }
 
   private keyNameToScancode(key: string): number {
-    const map: Record<string, number> = {
-      'A': 65, 'B': 66, 'C': 67, 'D': 68, 'E': 69, 'F': 70, 'G': 71, 'H': 72,
-      'I': 73, 'J': 74, 'K': 75, 'L': 76, 'M': 77, 'N': 78, 'O': 79, 'P': 80,
-      'Q': 81, 'R': 82, 'S': 83, 'T': 84, 'U': 85, 'V': 86, 'W': 87, 'X': 88,
-      'Y': 89, 'Z': 90, 'SPACE': 32, 'ENTER': 16777221, 'ESCAPE': 16777217,
-      'TAB': 16777218, 'BACKSPACE': 16777220, 'UP': 16777232, 'DOWN': 16777234,
-      'LEFT': 16777231, 'RIGHT': 16777233, 'SHIFT': 16777237, 'CTRL': 16777238,
-      'ALT': 16777240, 'F1': 16777244, 'F2': 16777245, 'F3': 16777246,
-      'F4': 16777247, 'F5': 16777248, 'F6': 16777249, 'F7': 16777250,
-      'F8': 16777251, 'F9': 16777252, 'F10': 16777253, 'F11': 16777254,
-      'F12': 16777255,
-    };
     const upper = key.toUpperCase();
-    return map[upper] || (key.length === 1 ? key.charCodeAt(0) : 0);
+    if (upper === 'SPACE') return 32;
+    if (upper.length === 1) return upper.charCodeAt(0);
+    const special = 1 << 22;
+    const functionKey = /^F([1-9]|1[0-2])$/.exec(upper);
+    if (functionKey) return special + 27 + Number(functionKey[1]);
+    const offsets: Record<string, number> = {
+      ESCAPE: 1, TAB: 2, BACKSPACE: 4, ENTER: 5, LEFT: 15, UP: 16, RIGHT: 17, DOWN: 18,
+      SHIFT: 21, CTRL: 22, ALT: 24,
+    };
+    return offsets[upper] ? special + offsets[upper] : 0;
   }
 
   private async handleManageExportPresets(args: any) {
@@ -5467,46 +5559,67 @@ export class GodotServer {
       return createErrorResponse('projectPath and action are required.');
     if (!validatePath(args.projectPath))
       return createErrorResponse('Invalid path.');
-    const projectFile = join(args.projectPath, 'project.godot');
-    if (!existsSync(projectFile))
+    if (!existsSync(join(args.projectPath, 'project.godot')))
       return createErrorResponse(`Not a valid Godot project: ${args.projectPath}`);
     const presetsFile = join(args.projectPath, 'export_presets.cfg');
     try {
+      if (!isPathWithinRoot(presetsFile, args.projectPath))
+        return createErrorResponse('export_presets.cfg is outside the project directory.');
+      const content = existsSync(presetsFile) ? readFileSync(presetsFile, 'utf8') : '';
+      const sections = configSections(content);
+      const presets = exportPresets(sections);
       if (args.action === 'list') {
-        if (!existsSync(presetsFile))
-          return { content: [{ type: 'text', text: JSON.stringify({ presets: [] }, null, 2) }] };
-        const content = readFileSync(presetsFile, 'utf8');
-        const presets: Array<{ name: string; platform: string }> = [];
-        const nameMatches = content.matchAll(/name="([^"]+)"/g);
-        const platformMatches = content.matchAll(/platform="([^"]+)"/g);
-        const names = [...nameMatches].map(m => m[1]);
-        const platforms = [...platformMatches].map(m => m[1]);
-        for (let i = 0; i < names.length; i++) {
-          presets.push({ name: names[i], platform: platforms[i] || 'unknown' });
-        }
-        return { content: [{ type: 'text', text: JSON.stringify({ presets }, null, 2) }] };
-      } else if (args.action === 'add') {
-        if (!args.name || !args.platform)
-          return createErrorResponse('name and platform are required for add action.');
-        const runnable = args.runnable ? 'true' : 'false';
-        const presetBlock = `\n[preset.${Date.now()}]\n\nname="${args.name}"\nplatform="${args.platform}"\nrunnable=${runnable}\n`;
-        let content = existsSync(presetsFile) ? readFileSync(presetsFile, 'utf8') : '';
-        content += presetBlock;
-        writeFileSync(presetsFile, content, 'utf8');
-        return { content: [{ type: 'text', text: `Export preset "${args.name}" added for platform "${args.platform}".` }] };
-      } else if (args.action === 'remove') {
-        if (!args.name)
-          return createErrorResponse('name is required for remove action.');
-        if (!existsSync(presetsFile))
-          return createErrorResponse('No export_presets.cfg file found.');
-        let content = readFileSync(presetsFile, 'utf8');
-        // Remove the preset section containing the given name
-        const pattern = new RegExp(`\\[preset\\.[^\\]]+\\]\\s*\\n[\\s\\S]*?name="${args.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[\\s\\S]*?(?=\\[preset\\.|$)`, 'g');
-        content = content.replace(pattern, '');
-        writeFileSync(presetsFile, content, 'utf8');
-        return { content: [{ type: 'text', text: `Export preset "${args.name}" removed.` }] };
+        const result = { presets: presets.map(({ name, platform }) => ({ name, platform })) };
+        return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
       }
-      return createErrorResponse('Invalid action. Use "list", "add", or "remove".');
+      if (!['add', 'remove'].includes(args.action))
+        return createErrorResponse('Invalid action. Use "list", "add", or "remove".');
+      if (typeof args.name !== 'string' || !args.name)
+        return createErrorResponse(`name is required for ${args.action} action.`);
+      const existing = presets.find(preset => preset.name === args.name);
+      if (args.action === 'add') {
+        if (typeof args.platform !== 'string' || !args.platform)
+          return createErrorResponse('platform is required for add action.');
+        if (existing) return createErrorResponse(`Export preset "${args.name}" already exists.`);
+      } else if (!existing) {
+        return createErrorResponse(`Export preset "${args.name}" was not found.`);
+      }
+      const indices = new Map<string, number | null>();
+      let next = 0;
+      for (const preset of presets) {
+        indices.set(preset.id, preset === existing ? null : next++);
+      }
+      let updated = reindexPresets(content, sections, indices);
+      if (args.action === 'add') {
+        const eol = content.includes('\r\n') ? '\r\n' : '\n';
+        if (updated && !updated.endsWith('\n')) updated += eol;
+        updated += [
+          '', `[preset.${next}]`, '', `name=${JSON.stringify(args.name)}`, `platform=${JSON.stringify(args.platform)}`,
+          `runnable=${Boolean(args.runnable)}`, 'export_filter="all_resources"', 'include_filter=""', 'exclude_filter=""',
+          '', `[preset.${next}.options]`, '', 'custom_template/debug=""', 'custom_template/release=""', '',
+        ].join(eol);
+      }
+      // Godot pairs its separate credentials file with presets by numeric index.
+      const credentialsFile = join(args.projectPath, '.godot', 'export_credentials.cfg');
+      let originalCredentials: string | undefined;
+      if ([...indices].some(([id, index]) => id !== String(index)) && existsSync(credentialsFile)) {
+        if (!isPathWithinRoot(credentialsFile, args.projectPath))
+          return createErrorResponse('export_credentials.cfg is outside the project directory.');
+        const credentials = readFileSync(credentialsFile, 'utf8');
+        const reindexed = reindexPresets(credentials, configSections(credentials), indices);
+        if (credentials !== reindexed) {
+          writeConfigFile(credentialsFile, reindexed);
+          originalCredentials = credentials;
+        }
+      }
+      try {
+        writeConfigFile(presetsFile, updated);
+      } catch (error) {
+        if (originalCredentials !== undefined) writeConfigFile(credentialsFile, originalCredentials);
+        throw error;
+      }
+      const result = args.action === 'add' ? `added for platform "${args.platform}"` : 'removed';
+      return { content: [{ type: 'text', text: `Export preset "${args.name}" ${result}.` }] };
     } catch (error: any) {
       return createErrorResponse(`Failed to manage export presets: ${error?.message || 'Unknown error'}`);
     }
@@ -5716,7 +5829,7 @@ export class GodotServer {
     try {
       const exportFlag = args.debug ? '--export-debug' : '--export-release';
       const exportArgs = ['--headless', '--path', args.projectPath, exportFlag, args.presetName, args.outputPath];
-      const { stdout, stderr } = await execFileAsync(this.godotPath!, exportArgs, { timeout: 120000 });
+      const { stdout, stderr } = await execFileAsync(this.engineExecutable(), exportArgs, { timeout: 120000, windowsHide: true });
       if (stderr && stderr.includes('ERROR'))
         return createErrorResponse(`Export failed: ${stderr}`);
       return { content: [{ type: 'text', text: `Export succeeded.\n\nOutput: ${stdout || args.outputPath}` }] };
@@ -6334,8 +6447,8 @@ export class GodotServer {
     if (!validatePath(args.projectPath) || !validatePath(args.filePath) || !validatePath(args.newPath)) return createErrorResponse('Invalid path.');
     const projectFile = join(args.projectPath, 'project.godot');
     if (!existsSync(projectFile)) return createErrorResponse(`Not a valid Godot project: ${args.projectPath}`);
-    const srcFull = join(args.projectPath, args.filePath);
-    const dstFull = join(args.projectPath, args.newPath);
+    const srcFull = resolveProjectFile(args.projectPath, args.filePath);
+    const dstFull = resolveProjectFile(args.projectPath, args.newPath);
     if (!existsSync(srcFull)) return createErrorResponse(`File not found: ${args.filePath}`);
     try {
       const dstDir = dirname(dstFull);
@@ -6359,41 +6472,37 @@ export class GodotServer {
   private async runGdScriptCheck(
     projectPath: string,
     scriptFull: string
-  ): Promise<{ completed: boolean; errors: ReturnType<typeof parseGodotScriptDiagnostics>; error?: string }> {
-    let output = '';
-    let failed = false;
-    // res:// path of the target script, relative to the project root.
+  ): Promise<{ completed: boolean; errors: ReturnType<typeof parseGodotScriptDiagnostics>; error?: string; hint?: string }> {
     const scriptRes = `res://${relative(projectPath, scriptFull).replace(/\\/g, '/')}`;
+    let stderr: string;
     try {
-      // NOTE: this deliberately does NOT use `--check-only --script <path>`.
-      // That mode parses/compiles the script from Object._init(), which runs
-      // before Main::start() registers project autoload singletons, so only
-      // one autoload (whichever the engine happens to resolve first) is ever
-      // visible — every other autoload reference is misreported as
-      // "Identifier not found". validate_script.gd instead loads the target
-      // script from SceneTree._initialize(), which runs after autoloads are
-      // live, so all of them resolve correctly while genuine compile errors
-      // are still reported the same way.
-      const { stdout, stderr } = await execFileAsync(
-        this.godotPath!,
-        ['--headless', '--path', projectPath, '--script', this.validateScriptPath, scriptRes],
-        { timeout: 30000, maxBuffer: 16 * 1024 * 1024 }
+      const result = await execFileAsync(
+        this.engineExecutable(),
+        ['--headless', '--path', projectPath, '--script', this.validateScriptPath, '--', scriptRes],
+        { timeout: 30000, maxBuffer: 16 * 1024 * 1024, windowsHide: true }
       );
-      output = `${stdout ?? ''}${stderr ?? ''}`;
+      stderr = result.stderr;
     } catch (error: any) {
-      failed = true;
-      output = `${error?.stdout ?? ''}${error?.stderr ?? ''}`;
       const aborted = error?.killed === true || error?.signal != null ||
         error?.code === 'ETIMEDOUT' || error?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
       if (aborted) return { completed: false, errors: [], error: 'Godot timed out or produced too much output' };
-      if (!output) return { completed: false, errors: [], error: error?.message || 'Unknown error' };
+      const detail = (error?.stderr || error?.stdout || error?.message || 'Unknown error').trim();
+      return { completed: false, errors: [], error: detail.split(/\r?\n/).slice(-6).join(' ') };
     }
-    const errors = parseGodotScriptDiagnostics(output);
-    if (errors.length === 0 && failed) {
-      const tail = output.trim().split(/\r?\n/).slice(-6).join(' ');
-      return { completed: false, errors: [], error: `Godot exited with an error: ${tail}` };
-    }
-    return { completed: true, errors };
+    const report = /^MCP_VALIDATE_BEGIN\r?\n([\s\S]*?)^MCP_VALIDATE_END (valid|invalid|unloaded)\r?$/m.exec(stderr);
+    if (!report) return { completed: false, errors: [], error: 'Godot did not complete the script check' };
+    // Loading may run static initializers. Their runtime messages are separate from compilation.
+    const compilerOutput = report[1].replace(/^SCRIPT ERROR:(?!\s*(?:Parse|Compile) Error:).*$/gm, '');
+    const errors = parseGodotScriptDiagnostics(compilerOutput);
+    if (errors.length === 0 && report[2] === 'unloaded')
+      return { completed: false, errors: [], error: `Godot could not load ${scriptRes}` };
+    if (errors.length === 0 && report[2] === 'invalid')
+      errors.push({ file: scriptRes, message: 'Godot rejected the script without a diagnostic.' });
+    const unresolvedName = errors.some(({ message }) => /Identifier .+ not declared|Could not find (?:type|base class)/i.test(message));
+    const hint = unresolvedName && !existsSync(join(projectPath, '.godot', 'global_script_class_cache.cfg'))
+      ? 'If the missing name is a project class_name, run import_project_assets to build the Godot class cache, then validate again.'
+      : undefined;
+    return { completed: true, errors, hint };
   }
 
   private async handleValidateScript(args: any) {
@@ -6403,7 +6512,7 @@ export class GodotServer {
     if (!/\.gd$/i.test(args.scriptPath)) return createErrorResponse('validate_script only checks GDScript (.gd) files.');
     const projectFile = join(args.projectPath, 'project.godot');
     if (!existsSync(projectFile)) return createErrorResponse(`Not a valid Godot project: ${args.projectPath}`);
-    const scriptFull = join(args.projectPath, args.scriptPath);
+    const scriptFull = resolveProjectFile(args.projectPath, args.scriptPath);
     if (!existsSync(scriptFull)) return createErrorResponse(`Script does not exist: ${args.scriptPath}`);
     if (!this.godotPath) {
       await this.detectGodotPath();
@@ -6416,7 +6525,7 @@ export class GodotServer {
       content: [
         {
           type: 'text',
-          text: JSON.stringify({ valid: check.errors.length === 0, scriptPath: args.scriptPath, errorCount: check.errors.length, errors: check.errors }, null, 2),
+          text: JSON.stringify({ valid: check.errors.length === 0, scriptPath: args.scriptPath, errorCount: check.errors.length, errors: check.errors, hint: check.hint }, null, 2),
         },
       ],
     };
@@ -6502,8 +6611,13 @@ export class GodotServer {
         if (explicit) results.push({ scriptPath: rel, checked: false, error: 'Not a valid .gd path' });
         continue;
       }
-      if (!existsSync(join(args.projectPath, rel))) {
+      const scriptFull = resolveProjectFile(args.projectPath, rel);
+      if (!existsSync(scriptFull)) {
         if (explicit) results.push({ scriptPath: rel, checked: false, error: 'Script does not exist' });
+        continue;
+      }
+      if (!isPathWithinRoot(scriptFull, args.projectPath)) {
+        results.push({ scriptPath: rel, checked: false, error: 'Script is outside the project directory' });
         continue;
       }
       toCheck.push(rel);
@@ -6514,12 +6628,12 @@ export class GodotServer {
       return createErrorResponse(`Too many scripts to validate (${toCheck.length} > ${MAX_BATCH}). Narrow the scope or pass an explicit scriptPaths list.`);
 
     for (const rel of toCheck) {
-      const check = await this.runGdScriptCheck(args.projectPath, join(args.projectPath, rel));
+      const check = await this.runGdScriptCheck(args.projectPath, resolveProjectFile(args.projectPath, rel));
       if (!check.completed) {
         results.push({ scriptPath: rel, checked: false, error: check.error });
       } else {
         if (check.errors.length > 0) filesWithErrors++;
-        results.push({ scriptPath: rel, checked: true, valid: check.errors.length === 0, errorCount: check.errors.length, errors: check.errors });
+        results.push({ scriptPath: rel, checked: true, valid: check.errors.length === 0, errorCount: check.errors.length, errors: check.errors, hint: check.hint });
       }
     }
 
@@ -7063,33 +7177,32 @@ export class GodotServer {
         );
       }
 
-      // Prepare parameters for the operation (already in camelCase)
-      const params = {
-        projectPath: args.projectPath,
-      };
-
-      // Execute the operation
-      const { stdout, stderr } = await this.executeOperation('resave_resources', params, args.projectPath);
-
-      if (stderr && stderr.includes('Failed to')) {
-        return createErrorResponse(
-          `Failed to update project UIDs: ${stderr}`
-        );
+      const path = realpathSync(args.projectPath);
+      let update = this.uidUpdates.get(path);
+      if (!update) {
+        update = this.updateProjectUids(path).finally(() => this.uidUpdates.delete(path));
+        this.uidUpdates.set(path, update);
       }
-
-      return {
-        content: [
-          {
-            type: 'text',
-            text: `Project UIDs updated successfully.\n\nOutput: ${stdout}`,
-          },
-        ],
-      };
+      return { content: [{ type: 'text', text: await update }] };
     } catch (error: any) {
       return createErrorResponse(
         `Failed to update project UIDs: ${error?.message || 'Unknown error'}`
       );
     }
+  }
+
+  private readUidResult(stdout: string): string {
+    const result = stdout.split(/\r?\n/).find(line => line.startsWith('UID_RESULT '));
+    if (!result) throw new Error('Godot did not report the UID result.');
+    return result.slice('UID_RESULT '.length);
+  }
+
+  private async updateProjectUids(projectPath: string): Promise<string> {
+    // The editor import generates and registers script, shader and imported asset UIDs.
+    const imported = await this.importProjectAssets(projectPath);
+    if (imported.error) throw new Error([imported.error, imported.stderr].filter(Boolean).join('\n'));
+    const { stdout } = await this.executeOperation('resave_resources', {}, projectPath);
+    return this.readUidResult(stdout);
   }
 
   /**
@@ -7126,6 +7239,27 @@ export class GodotServer {
       console.error(`[SERVER] Using Godot at: ${this.godotPath}`);
 
       const transport = new StdioServerTransport();
+      let closing = false;
+      const shutdown = async () => {
+        if (closing) return;
+        closing = true;
+        try {
+          await this.cleanup();
+        } catch (error) {
+          console.error('[SERVER] Failed to shut down:', error);
+          process.exitCode = 1;
+        } finally {
+          process.off('SIGINT', shutdown);
+          process.off('SIGTERM', shutdown);
+          process.stdin.off('end', shutdown);
+          process.stdin.off('close', shutdown);
+        }
+      };
+      process.on('SIGINT', shutdown);
+      process.on('SIGTERM', shutdown);
+      process.stdin.on('end', shutdown);
+      process.stdin.on('close', shutdown);
+      this.server.onclose = shutdown;
       await this.server.connect(transport);
       console.error('Godot MCP server running on stdio');
     } catch (error: unknown) {

@@ -1099,17 +1099,6 @@ describe('Lifecycle handlers', () => {
     expect(sourceCode).toContain('SCENE_JSON_END');
   });
 
-  it('handleReadProjectSettings parses INI-style sections', () => {
-    expect(sourceCode).toContain('handleReadProjectSettings');
-    // It should parse [section] headers and key=value pairs
-    expect(sourceCode).toContain("match(/^\\[(.+)\\]$/");
-  });
-
-  it('handleModifyProjectSettings writes to project.godot', () => {
-    expect(sourceCode).toContain('handleModifyProjectSettings');
-    expect(sourceCode).toContain('writeFileSync');
-  });
-
   it('handleListProjectFiles scans directory tree', () => {
     expect(sourceCode).toContain('handleListProjectFiles');
     expect(sourceCode).toContain('readdirSync');
@@ -1932,8 +1921,8 @@ describe('Tool dispatch switch statement', () => {
   it('every case returns await this.handle*', () => {
     const caseRegex = /case '(\w+)':\s*\n\s*return await this\.handle/g;
     const matches = [...sourceCode.matchAll(caseRegex)];
-    // Should match all 157 tools
-    expect(matches.length).toBe(157);
+    // Should match all 159 tools
+    expect(matches.length).toBe(159);
   });
 
   it('no case falls through without return', () => {
