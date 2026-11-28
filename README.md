@@ -18,6 +18,13 @@ This project is built upon and extends [godot-mcp](https://github.com/Coding-Sol
 
 The original godot-mcp provided 20 tools for basic project management and scene creation. This fork extends it to **159 tools** with the following major additions:
 
+### Godot 4.7.2
+
+Generated export workflows and Dockerfiles target Godot 4.7.2 stable by default.
+Pass `godotVersion` to either generator to build with a different engine version.
+For local exports, install the export templates matching your engine in Godot's
+**Editor > Manage Export Templates**.
+
 ### New in 3.1
 - **`validate_script` autoload resolution** - Script validation now compiles the target through a `SceneTree` at `_initialize()` (after project autoloads are registered) instead of `--check-only` at `_init()`. References to autoload singletons no longer produce false `Identifier not found` errors, while real syntax/type errors are still caught. Verified building a full game whose scripts reference several autoloads.
 - **`manage_input_map` event merging** - Adding a second key to an existing input action now merges it into that action's `events` array (with `physical_keycode` de-duplication) instead of writing a duplicate `actionname=` line, which previously left `project.godot` malformed and silently dropped earlier bindings.
@@ -477,7 +484,7 @@ The original godot-mcp provided 20 tools for basic project management and scene 
 
 ## Requirements
 
-- [Godot Engine](https://godotengine.org/download) 4.4 or later. The Windows integration tests cover Godot 4.4.1 and 4.7.1.
+- [Godot Engine](https://godotengine.org/download) 4.4 or later. The current integration target is Godot 4.7.2 stable.
 - (Optional) [.NET SDK](https://dotnet.microsoft.com/download) 8.0+ and the Godot .NET (C#) build, only if you use `create_project`'s `dotnet: true` flag or `create_csharp_script`
 - [Node.js](https://nodejs.org/) >= 18.0.0
 - An AI assistant that supports MCP (Claude Code, Cline, Cursor, etc.)
@@ -619,7 +626,7 @@ npm test
 npm audit --audit-level=moderate
 ```
 
-CI runs on Node.js 22 and 24 without publishing packages or deploying services.
+CI runs on Node.js 22 and 24. The Node.js 22 job runs the integration tests against Godot 4.7.2 on Linux.
 `npm test` builds the server first so executable-entry tests use current code.
 Tests include real MCP requests over the SDK's in-memory transport, filesystem
 boundary checks, symbolic link escapes, project scaffolding, schema validation

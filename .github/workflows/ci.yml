@@ -20,5 +20,17 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
+      - name: Install Godot 4.7.2 for engine integration tests
+        if: matrix.node == 22
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive=Godot_v4.7.2-stable_linux.x86_64.zip
+          curl --fail --location --retry 3 --output "$archive" "https://github.com/godotengine/godot-builds/releases/download/4.7.2-stable/$archive"
+          echo "cadd3204e728a35d3f13adb7fd0d7902636b79f6b95c40c265eb73b6c35329e4  $archive" | sha256sum --check
+          unzip -q "$archive"
+          engine="$PWD/Godot_v4.7.2-stable_linux.x86_64"
+          chmod +x "$engine"
+          "$engine" --version
+          echo "GODOT_SMOKE_PATH=$engine" >> "$GITHUB_ENV"
       - run: npm test
       - run: npm audit --audit-level=moderate

@@ -285,8 +285,14 @@ export function collectGdPaths(outputs: string[]): string[] {
   return result;
 }
 
-export const DEFAULT_GODOT_NET_SDK_VERSION = '4.4.0';
+export const DEFAULT_GODOT_VERSION = '4.7.2';
+export const DEFAULT_GODOT_NET_SDK_VERSION = DEFAULT_GODOT_VERSION;
 export const DEFAULT_DOTNET_TARGET_FRAMEWORK = 'net8.0';
+
+export function parseGodotNetSdkVersion(version: string): string | null {
+  const match = version.trim().match(/^(\d+\.\d+)(?:\.(\d+))?\b/);
+  return match ? `${match[1]}.${match[2] ?? '0'}` : null;
+}
 
 export function toDotnetIdentifier(name: string): string {
   const cleaned = (name || '').replace(/[^A-Za-z0-9_]/g, '_');
@@ -305,21 +311,26 @@ export function isValidCsharpIdentifier(name: string): boolean {
   return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name);
 }
 
-export function generateGodotProjectFeatures(isDotnet: boolean, version: string = '4.4'): string {
+export function generateGodotProjectFeatures(isDotnet: boolean, version: string = DEFAULT_GODOT_VERSION): string {
+  const featureVersion = version.split('.').slice(0, 2).join('.');
   return isDotnet
-    ? `PackedStringArray("${version}", "C#")`
-    : `PackedStringArray("${version}")`;
+    ? `PackedStringArray("${featureVersion}", "C#")`
+    : `PackedStringArray("${featureVersion}")`;
 }
 
 export function generateCsprojContent(
   projectName: string,
   sdkVersion: string = DEFAULT_GODOT_NET_SDK_VERSION,
-  targetFramework: string = DEFAULT_DOTNET_TARGET_FRAMEWORK
+  targetFramework?: string
 ): string {
   const rootNamespace = toDotnetIdentifier(projectName);
+  const [major, minor] = sdkVersion.split('.').map(Number);
+  const androidFramework = targetFramework === undefined && major === 4 && minor >= 5
+    ? '\n    <TargetFramework Condition="\'$(GodotTargetPlatform)\' == \'android\'">net9.0</TargetFramework>'
+    : '';
   return `<Project Sdk="Godot.NET.Sdk/${sdkVersion}">
   <PropertyGroup>
-    <TargetFramework>${targetFramework}</TargetFramework>
+    <TargetFramework>${targetFramework ?? DEFAULT_DOTNET_TARGET_FRAMEWORK}</TargetFramework>${androidFramework}
     <EnableDynamicLoading>true</EnableDynamicLoading>
     <Nullable>enable</Nullable>
     <RootNamespace>${rootNamespace}</RootNamespace>

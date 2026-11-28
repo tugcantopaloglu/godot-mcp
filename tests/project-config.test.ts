@@ -42,6 +42,28 @@ describe('Godot project configuration over MCP', () => {
     return result.content[0].text as string;
   }
 
+  it.each([
+    [undefined, '4.7.2'],
+    ['4.4.1-stable', '4.4.1'],
+    ['4.5', '4.5'],
+  ])('generates matching export assets for version %s', async (godotVersion, version) => {
+    const projectPath = project();
+    const request = { action: 'create', godotVersion };
+    await call('manage_ci_pipeline', projectPath, { ...request, platforms: ['Desktop Linux'] });
+    const workflow = await call('manage_ci_pipeline', projectPath, { action: 'read' });
+    expect(workflow).toContain(`image: barichello/godot-ci:${version}\n`);
+    expect(workflow).toContain('XDG_DATA_HOME: /root/.local/share');
+    expect(workflow).toContain('PRESET: "Desktop Linux"');
+
+    await call('manage_docker_export', projectPath, { ...request, exportPreset: 'Desktop Linux' });
+    const dockerfile = await call('manage_docker_export', projectPath, { action: 'read' });
+    expect(dockerfile).toContain(`ARG GODOT_VERSION=${version}-stable\n`);
+    expect(dockerfile).toContain('godot-builds/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_linux.x86_64.zip');
+    expect(dockerfile).toContain('godot-builds/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_export_templates.tpz');
+    expect(dockerfile).toContain('export_templates/$(cat templates/version.txt)');
+    expect(dockerfile).toContain('"--export-release", "Desktop Linux", "build/game"');
+  });
+
   it('reads complete Variant values and changes only the requested value', async () => {
     const initial = '{\r\n"events": [\r\nObject(InputEventKey,"resource_name":"[ui]; =")\r\n],\r\n"other": 3\r\n}';
     const updated = '{\r\n"format": "$& $1 $$",\r\n"events": []\r\n}';

@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   toDotnetIdentifier,
   isValidCsharpIdentifier,
+  parseGodotNetSdkVersion,
   generateGodotProjectFeatures,
   generateCsprojContent,
   generateCsharpScriptSource,
@@ -24,15 +25,26 @@ describe('toDotnetIdentifier', () => {
 
 describe('generateGodotProjectFeatures', () => {
   it('omits the C# feature for a plain project', () => {
-    expect(generateGodotProjectFeatures(false)).toBe('PackedStringArray("4.4")');
+    expect(generateGodotProjectFeatures(false)).toBe('PackedStringArray("4.7")');
   });
   it('adds the C# feature (not DotNet) for a .NET project', () => {
     const f = generateGodotProjectFeatures(true);
-    expect(f).toBe('PackedStringArray("4.4", "C#")');
+    expect(f).toBe('PackedStringArray("4.7", "C#")');
     expect(f).not.toContain('DotNet');
   });
   it('honors an explicit version', () => {
     expect(generateGodotProjectFeatures(true, '4.5')).toBe('PackedStringArray("4.5", "C#")');
+  });
+});
+
+describe('parseGodotNetSdkVersion', () => {
+  it.each([
+    ['4.7.2.stable.mono.official.aabbccdd\n', '4.7.2'],
+    ['4.4.1.stable.official.aabbccdd', '4.4.1'],
+    ['4.4.stable.official.aabbccdd', '4.4.0'],
+    ['unknown', null],
+  ])('maps engine output %s to its SDK version', (output, expected) => {
+    expect(parseGodotNetSdkVersion(output)).toBe(expected);
   });
 });
 
@@ -45,6 +57,10 @@ describe('generateCsprojContent', () => {
     expect(csproj).toContain(`<TargetFramework>${DEFAULT_DOTNET_TARGET_FRAMEWORK}</TargetFramework>`);
     expect(csproj).toContain('<EnableDynamicLoading>true</EnableDynamicLoading>');
   });
+  it('uses the Android target framework for newer engines', () => {
+    expect(csproj).toContain(`Condition="'$(GodotTargetPlatform)' == 'android'">net9.0</TargetFramework>`);
+    expect(generateCsprojContent('Game', '4.4.1')).not.toContain('GodotTargetPlatform');
+  });
   it('sanitizes the root namespace', () => {
     expect(csproj).toContain('<RootNamespace>My_Game</RootNamespace>');
   });
@@ -52,6 +68,7 @@ describe('generateCsprojContent', () => {
     const c = generateCsprojContent('X', '4.5.0', 'net9.0');
     expect(c).toContain('Godot.NET.Sdk/4.5.0');
     expect(c).toContain('<TargetFramework>net9.0</TargetFramework>');
+    expect(c).not.toContain('GodotTargetPlatform');
   });
 });
 

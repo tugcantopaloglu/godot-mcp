@@ -97,12 +97,12 @@ describe('MCP filesystem boundaries', () => {
   });
 
   it('propagates the detected engine version to new project feature flags', async () => {
-    const version = vi.spyOn(instance, 'detectGodotNetSdkVersion').mockResolvedValue('4.7.0');
+    const version = vi.spyOn(instance, 'detectGodotNetSdkVersion').mockResolvedValue('4.7.2');
     const destination = join(allowed, 'scaffold');
     const result = await client.callTool({ name: 'create_project', arguments: { projectPath: destination, projectName: 'Scaffold', dotnet: true } });
     expect(result.isError).not.toBe(true);
     expect(readFileSync(join(destination, 'project.godot'), 'utf8')).toContain('PackedStringArray("4.7", "C#")');
-    expect(readFileSync(join(destination, 'Scaffold.csproj'), 'utf8')).toContain('Godot.NET.Sdk/4.7.0');
+    expect(readFileSync(join(destination, 'Scaffold.csproj'), 'utf8')).toContain('Godot.NET.Sdk/4.7.2');
     version.mockRestore();
   });
 
