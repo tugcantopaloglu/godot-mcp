@@ -7,10 +7,16 @@ export function appendBoundedLines(buffer: string[], lines: string[], capacity =
   return dropped;
 }
 
-export function readLogPage(buffer: string[], offset: number, cursor: number, limit = 200) {
+// A page ends at `limit` lines or once it holds `maxChars` characters, whichever comes first,
+// so one burst of output cannot produce a response that stalls the client.
+export function readLogPage(buffer: string[], offset: number, cursor: number, limit = 200, maxChars = 32_000) {
   if (!Number.isSafeInteger(cursor) || cursor < 0) throw new Error('cursor must be a nonnegative safe integer.');
   if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new Error('limit must be an integer from 1 to 500.');
   const start = Math.min(buffer.length, Math.max(0, cursor - offset));
-  const lines = buffer.slice(start, start + limit);
-  return { lines, nextCursor: offset + start + lines.length, dropped: cursor < offset, hasMore: start + lines.length < buffer.length };
+  let end = start;
+  for (let chars = 0; end < buffer.length && end - start < limit; end++) {
+    chars += buffer[end].length;
+    if (chars > maxChars && end > start) break;
+  }
+  return { lines: buffer.slice(start, end), nextCursor: offset + end, dropped: cursor < offset, hasMore: end < buffer.length };
 }

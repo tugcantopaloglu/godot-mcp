@@ -11,6 +11,8 @@ export const PARAMETER_MAPPINGS: Record<string, string> = {
   'project_path': 'projectPath',
   'case_sensitive': 'caseSensitive',
   'max_results': 'maxResults',
+  'output_cursor': 'outputCursor',
+  'error_cursor': 'errorCursor',
   'scene_path': 'scenePath',
   'root_node_type': 'rootNodeType',
   'parent_node_path': 'parentNodePath',

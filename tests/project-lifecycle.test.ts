@@ -168,6 +168,33 @@ describe('project process lifecycle over MCP', () => {
     expect((await call('stop_project')).error).toBe(true);
   });
 
+  it('returns only unread debug output on each call and rereads from an explicit cursor', async () => {
+    const child = nextChild();
+    await success('run_project', { projectPath: project });
+    child.stdout.write('one\ntwo\nthree\n');
+    child.stderr.write('warning\n');
+    await expect.poll(async () => {
+      const page = JSON.parse(await success('get_debug_output', { outputCursor: 0, errorCursor: 0 }));
+      return [page.outputCursor, page.errorCursor];
+    }).toEqual([3, 1]);
+
+    const first = JSON.parse(await success('get_debug_output', { outputCursor: 0, errorCursor: 0, limit: 2 }));
+    expect(first).toMatchObject({ output: ['one', 'two'], errors: ['warning'], outputCursor: 2, errorCursor: 1, hasMore: true, dropped: false, running: true });
+    const second = JSON.parse(await success('get_debug_output'));
+    expect(second).toMatchObject({ output: ['three'], errors: [], outputCursor: 3, errorCursor: 1, hasMore: false });
+    expect(JSON.parse(await success('get_debug_output'))).toMatchObject({ output: [], errors: [] });
+
+    child.stdout.write('four\n');
+    await expect.poll(async () => JSON.parse(await success('get_debug_output', { outputCursor: 3 })).output).toEqual(['four']);
+    expect(JSON.parse(await success('game_get_logs')).logs).toEqual(['one', 'two', 'three', 'four']);
+    expect(JSON.parse(await success('get_debug_output', { output_cursor: 0 })).output).toHaveLength(4);
+    expect((await call('get_debug_output', { limit: 501 })).error).toBe(true);
+
+    const stopped = JSON.parse(await success('stop_project'));
+    expect(stopped).toMatchObject({ finalOutput: ['terminated'], finalErrors: [], hasMore: false });
+    expect(JSON.parse(await success('get_debug_output'))).toMatchObject({ output: [], running: false });
+  });
+
   it('preserves the replacement project bridge and returns output drained during stop', async () => {
     const secondProject = makeProject('second');
     const first = nextChild();

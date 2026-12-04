@@ -125,6 +125,31 @@ describe('bounded runtime logs', () => {
     expect(buffer[1]).toBe('latest');
   });
 
+  it('ends a page at the character budget and always makes progress', () => {
+    const buffer = ['a'.repeat(40), 'b'.repeat(40), 'c'.repeat(40)];
+    expect(readLogPage(buffer, 0, 0, 200, 100)).toMatchObject({ lines: buffer.slice(0, 2), nextCursor: 2, hasMore: true });
+    expect(readLogPage(buffer, 0, 2, 200, 100)).toMatchObject({ lines: buffer.slice(2), nextCursor: 3, hasMore: false });
+    expect(readLogPage(buffer, 0, 0, 200, 10)).toMatchObject({ lines: buffer.slice(0, 1), nextCursor: 1, hasMore: true });
+  });
+
+  it('drains a burst of error output across bounded pages without losing retained lines', () => {
+    const buffer: string[] = [];
+    const offset = appendBoundedLines(buffer, Array.from({ length: 39_137 }, (_, index) => 'ERROR: block ' + index));
+    const drained: string[] = [];
+    let cursor = 0;
+    let pages = 0;
+    for (let hasMore = true; hasMore; pages++) {
+      const page = readLogPage(buffer, offset, cursor);
+      expect(page.lines.length).toBeLessThanOrEqual(200);
+      drained.push(...page.lines);
+      cursor = page.nextCursor;
+      hasMore = page.hasMore;
+    }
+    expect(pages).toBe(10);
+    expect(drained).toEqual(buffer);
+    expect(drained.at(-1)).toBe('ERROR: block 39136');
+  });
+
   it('rejects invalid cursors and page sizes', () => {
     expect(() => readLogPage([], 0, -1)).toThrow('cursor');
     expect(() => readLogPage([], 0, 0, 501)).toThrow('limit');

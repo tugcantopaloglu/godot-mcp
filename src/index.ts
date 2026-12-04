@@ -213,6 +213,9 @@ export class GodotServer {
   private nextRequestId: number = 1;
   private lastErrorIndex: number = 0;
   private lastLogIndex: number = 0;
+  // get_debug_output and stop_project keep their own read position, apart from game_get_logs and game_get_errors.
+  private debugOutputCursor: number = 0;
+  private debugErrorCursor: number = 0;
   private readonly INTERACTION_PORT = 9090;
   private readonly AUTOLOAD_NAME = 'McpInteractionServer';
 
@@ -976,10 +979,14 @@ export class GodotServer {
         },
         {
           name: 'get_debug_output',
-          description: 'Get output, errors and exit status for the latest project run',
+          description: 'Get new output, errors and exit status for the latest project run',
           inputSchema: {
             type: 'object',
-            properties: {},
+            properties: {
+              outputCursor: { type: 'integer', minimum: 0, description: 'Optional output position to read from; 0 rereads retained output' },
+              errorCursor: { type: 'integer', minimum: 0, description: 'Optional error position to read from; 0 rereads retained errors' },
+              limit: { type: 'integer', minimum: 1, maximum: 500, description: 'Maximum lines per stream, defaults to 200' },
+            },
             required: [],
           },
         },
@@ -3474,7 +3481,7 @@ export class GodotServer {
         case 'run_project':
           return await this.handleRunProject(request.params.arguments);
         case 'get_debug_output':
-          return await this.handleGetDebugOutput();
+          return await this.handleGetDebugOutput(request.params.arguments);
         case 'stop_project':
           return await this.handleStopProject();
         case 'get_godot_version':
@@ -3980,6 +3987,8 @@ export class GodotServer {
     this.lastOutput = null;
     this.lastLogIndex = 0;
     this.lastErrorIndex = 0;
+    this.debugOutputCursor = 0;
+    this.debugErrorCursor = 0;
 
     captureProcessLines(child.stdout, lines => {
       run.outputOffset += appendBoundedLines(run.output, lines);
@@ -3998,7 +4007,8 @@ export class GodotServer {
   /**
    * Handle the get_debug_output tool
    */
-  private async handleGetDebugOutput() {
+  private async handleGetDebugOutput(args: any = {}) {
+    args = normalizeParameters(args || {});
     const run = this.activeProcess ?? this.lastOutput;
     if (!run) {
       return createErrorResponse(
@@ -4006,26 +4016,37 @@ export class GodotServer {
       );
     }
 
+    try {
+      const page = this.readDebugPage(run, args);
+      const result = {
+        ...page,
+        running: !!this.activeProcess,
+        interactionConnected: !!this.activeProcess && this.gameConnection.connected,
+        exitCode: run.exitCode,
+        signal: run.signal,
+      };
+      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+    } catch (error: unknown) {
+      return createErrorResponse(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  /**
+   * Read the lines get_debug_output has not returned yet, one bounded page per stream.
+   */
+  private readDebugPage(run: GodotOutput, args: any = {}) {
+    const limit = args.limit ?? 200;
+    const output = readLogPage(run.output, run.outputOffset, args.outputCursor ?? this.debugOutputCursor, limit);
+    const errors = readLogPage(run.errors, run.errorOffset, args.errorCursor ?? this.debugErrorCursor, limit);
+    this.debugOutputCursor = output.nextCursor;
+    this.debugErrorCursor = errors.nextCursor;
     return {
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify(
-            {
-              output: run.output,
-              errors: run.errors,
-              outputOffset: run.outputOffset,
-              errorOffset: run.errorOffset,
-              running: !!this.activeProcess,
-              interactionConnected: !!this.activeProcess && this.gameConnection.connected,
-              exitCode: run.exitCode,
-              signal: run.signal,
-            },
-            null,
-            2
-          ),
-        },
-      ],
+      output: output.lines,
+      errors: errors.lines,
+      outputCursor: output.nextCursor,
+      errorCursor: errors.nextCursor,
+      hasMore: output.hasMore || errors.hasMore,
+      dropped: output.dropped || errors.dropped,
     };
   }
 
@@ -4038,10 +4059,12 @@ export class GodotServer {
       if (!run) return createErrorResponse('No active Godot process to stop.');
       try {
         await this.terminateProject(run);
+        const page = this.readDebugPage(run);
         const result = {
           message: 'Godot project stopped',
-          finalOutput: run.output,
-          finalErrors: run.errors,
+          finalOutput: page.output,
+          finalErrors: page.errors,
+          hasMore: page.hasMore,
           exitCode: run.exitCode,
           signal: run.signal,
         };
