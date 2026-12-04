@@ -149,33 +149,41 @@ func _load_scene_root(path: String) -> Node:
     return scene_root
 
 
-func _save_packed_scene(scene: PackedScene, path: String) -> bool:
+func _save_packed_scene(scene: PackedScene, path: String, verify: Callable) -> bool:
     var error = DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(path.get_base_dir()))
     if error == OK:
-        error = _save_resource(scene, path)
+        error = _save_resource(scene, path, verify)
     if error != OK:
         printerr("Failed to save scene %s: %s" % [path, error_string(error)])
         return false
     return true
 
 
-func _save_resource(resource: Resource, path: String) -> Error:
+func _save_resource(resource: Resource, path: String, verify := Callable()) -> Error:
     var extension = path.get_extension().to_lower()
-    if extension not in ["tscn", "tres"]:
+    var preserve_text_uid: bool = extension in ["tscn", "tres"]
+    if not preserve_text_uid and not verify.is_valid():
         return ResourceSaver.save(resource, path)
-    var uid = _read_resource_uid(path) if FileAccess.file_exists(path) else ResourceUID.INVALID_ID
-    if uid == ResourceUID.INVALID_ID:
-        uid = ResourceSaver.get_resource_id_for_path(path, true)
-    if uid == ResourceUID.INVALID_ID:
-        uid = ResourceUID.create_id()
+    var uid: int = ResourceUID.INVALID_ID
+    if preserve_text_uid:
+        if FileAccess.file_exists(path):
+            uid = _read_resource_uid(path)
+        if uid == ResourceUID.INVALID_ID:
+            uid = ResourceSaver.get_resource_id_for_path(path, true)
+        if uid == ResourceUID.INVALID_ID:
+            uid = ResourceUID.create_id()
+    elif extension == "scn" and FileAccess.file_exists(path) and ResourceSaver.has_method("set_uid"):
+        uid = _read_resource_uid(path)
     # Stage in the destination's directory so relative dependency paths stay valid.
     var staging = path.get_base_dir().path_join(".godot-mcp-%s.%s" % [ResourceUID.create_id(), extension])
     var error = ResourceSaver.save(resource, staging)
-    if error == OK:
+    if error == OK and uid != ResourceUID.INVALID_ID:
         if ResourceSaver.has_method("set_uid"):
             error = ResourceSaver.call("set_uid", staging, uid)
         else:
             error = _set_text_resource_uid(staging, uid)
+    if error == OK and verify.is_valid() and not _verify_scene_write(staging, path, verify):
+        error = ERR_INVALID_DATA
     if error == OK:
         error = DirAccess.rename_absolute(staging, path)
     if error != OK and FileAccess.file_exists(staging):
@@ -223,13 +231,76 @@ func _set_text_resource_uid(path: String, uid: int) -> Error:
     return error
 
 
-func _save_scene_tree(scene_root: Node, path: String) -> bool:
+func _save_scene_tree(scene_root: Node, path: String, verify: Callable) -> bool:
     var scene = PackedScene.new()
     var error = scene.pack(scene_root)
     if error != OK:
         printerr("Failed to pack scene %s: %s" % [path, error_string(error)])
         return false
-    return _save_packed_scene(scene, path)
+    return _save_packed_scene(scene, path, verify)
+
+
+func _verify_scene_write(saved_path: String, destination: String, verify: Callable) -> bool:
+    var scene := ResourceLoader.load(saved_path, "PackedScene", ResourceLoader.CACHE_MODE_IGNORE) as PackedScene
+    var scene_root: Node = scene.instantiate() if scene != null and scene.can_instantiate() else null
+    var mismatch: String = "the saved scene could not be reopened and instantiated"
+    if scene_root != null:
+        mismatch = verify.call(scene, scene_root)
+        scene_root.free()
+    if not mismatch.is_empty():
+        printerr("Scene write verification failed for %s: %s" % [destination, mismatch])
+        return false
+    return true
+
+
+func _report_scene_write(path: String, evidence: Dictionary) -> void:
+    evidence["scenePath"] = path
+    print("SCENE_WRITE_VERIFIED " + JSON.stringify(evidence))
+
+
+func _node_script_path(node: Node, scene_path: String) -> String:
+    var script := node.get_script() as Script
+    if script == null:
+        return ""
+    var script_path := script.resource_path
+    return script_path.substr(scene_path.length()) if not scene_path.is_empty() and script_path.begins_with(scene_path + "::") else script_path
+
+
+func _save_verified_node(scene_root: Node, node: Node, path: String, properties: Dictionary) -> bool:
+    var node_path := scene_root.get_path_to(node)
+    var node_class := node.get_class()
+    var script_path := _node_script_path(node, scene_root.scene_file_path)
+    var node_name := node.name
+    return _save_scene_tree(scene_root, path, func(_scene: PackedScene, restored_root: Node) -> String:
+        var restored := restored_root.get_node_or_null(node_path)
+        if restored == null or restored.name != node_name or restored.get_class() != node_class:
+            return "expected node %s of type %s" % [node_path, node_class]
+        if _node_script_path(restored, restored_root.scene_file_path) != script_path:
+            return "script on node %s did not persist" % node_path
+        for property in properties:
+            if not property in restored or not _scene_values_match(properties[property], restored.get(property)):
+                return "property '%s' on node %s did not persist with the requested value" % [property, node_path]
+        return "")
+
+
+func _scene_values_match(expected: Variant, actual: Variant) -> bool:
+    if typeof(expected) != typeof(actual):
+        return false
+    if expected is Resource:
+        return actual is Resource and expected.get_class() == actual.get_class() and expected.resource_path == actual.resource_path
+    match typeof(expected):
+        TYPE_FLOAT:
+            return is_equal_approx(expected, actual)
+        TYPE_VECTOR2, TYPE_VECTOR3, TYPE_COLOR, TYPE_QUATERNION, TYPE_RECT2, TYPE_AABB, TYPE_BASIS, TYPE_TRANSFORM3D, TYPE_TRANSFORM2D:
+            return expected.is_equal_approx(actual)
+    return expected == actual
+
+
+func _scene_node_structure(node: Node, subtree_root: Node, scene_path: String, structure: Array) -> void:
+    structure.append([subtree_root.get_path_to(node), node.name, node.get_class(), _node_script_path(node, scene_path)])
+    for child in node.get_children():
+        if child.owner != null:
+            _scene_node_structure(child, subtree_root, scene_path, structure)
 
 
 func create_scene(params):
@@ -239,12 +310,14 @@ func create_scene(params):
         quit(1)
         return
     scene_root.name = "root"
-    var saved = _save_scene_tree(scene_root, path)
+    var node_class: String = scene_root.get_class()
+    var saved = _save_verified_node(scene_root, scene_root, path, {})
     scene_root.free()
     if not saved:
         quit(1)
         return
     print("Scene created successfully at: " + path)
+    _report_scene_write(path, {"checks": ["node"], "nodePath": ".", "nodeType": node_class})
 
 
 func add_node(params):
@@ -274,12 +347,18 @@ func add_node(params):
     new_node.name = node_name
     parent.add_child(new_node)
     new_node.owner = scene_root
-    var saved = _set_properties(new_node, params.get("properties", {})) and _save_scene_tree(scene_root, path)
+    var expected_properties: Dictionary = {}
+    var saved := _set_properties(new_node, params.get("properties", {}), expected_properties)
+    var node_path := str(scene_root.get_path_to(new_node))
+    var node_class: String = new_node.get_class()
+    saved = saved and _save_verified_node(scene_root, new_node, path, expected_properties)
     scene_root.free()
     if not saved:
         quit(1)
         return
     print("Node '%s' of type '%s' added successfully" % [node_name, params.node_type])
+    _report_scene_write(path, {"checks": ["node", "properties"], "nodePath": node_path,
+        "nodeType": node_class, "properties": expected_properties.keys()})
 
 
 func load_sprite(params):
@@ -302,12 +381,14 @@ func load_sprite(params):
         quit(1)
         return
     sprite.texture = texture
-    var saved = _save_scene_tree(scene_root, path)
+    var node_path := str(scene_root.get_path_to(sprite))
+    var saved := _save_verified_node(scene_root, sprite, path, {"texture": texture})
     scene_root.free()
     if not saved:
         quit(1)
         return
     print("Sprite loaded successfully with texture: " + texture_path)
+    _report_scene_write(path, {"checks": ["node", "texture"], "nodePath": node_path, "texturePath": texture_path})
 
 # Export a scene as a MeshLibrary resource
 func export_mesh_library(params):
@@ -491,19 +572,41 @@ func resave_resources(_params):
 
 func save_scene(params):
     var source_path = _resource_path(params.scene_path)
-    var scene = load(source_path) as PackedScene
-    if scene == null:
+    var scene := load(source_path) as PackedScene
+    if scene == null or not scene.can_instantiate():
         printerr("Failed to load scene: " + source_path)
         quit(1)
         return
+    var original_state := scene.get_state()
     var path = _resource_path(params.get("new_path", source_path))
-    if not _save_packed_scene(scene, path):
+    if not _save_packed_scene(scene, path, func(restored_scene: PackedScene, _restored_root: Node) -> String:
+        var restored_state := restored_scene.get_state()
+        if not _stored_scene_structure_matches(original_state, restored_state):
+            return "the node structure changed while saving"
+        if _stored_connections(original_state) != _stored_connections(restored_state):
+            return "the stored signal connections changed while saving"
+        return ""):
         quit(1)
         return
     print("Scene saved successfully to: " + path)
+    _report_scene_write(path, {"checks": ["nodeStructure", "storedConnections"],
+        "nodeCount": original_state.get_node_count(), "connectionCount": original_state.get_connection_count()})
 
 
-func _set_properties(target: Object, properties) -> bool:
+func _stored_scene_structure_matches(expected: SceneState, actual: SceneState) -> bool:
+    if expected.get_node_count() != actual.get_node_count():
+        return false
+    for index in expected.get_node_count():
+        if expected.get_node_path(index) != actual.get_node_path(index) or expected.get_node_type(index) != actual.get_node_type(index):
+            return false
+        var expected_instance := expected.get_node_instance(index)
+        var actual_instance := actual.get_node_instance(index)
+        if expected_instance != actual_instance and not _scene_values_match(expected_instance, actual_instance):
+            return false
+    return true
+
+
+func _set_properties(target: Object, properties, expected_properties: Variant = null) -> bool:
     if not properties is Dictionary:
         printerr("Properties must be a JSON object")
         return false
@@ -523,6 +626,8 @@ func _set_properties(target: Object, properties) -> bool:
             if not property in target:
                 printerr("Unknown property '%s' on %s" % [property, target.get_class()])
                 return false
+            if expected_properties != null:
+                expected_properties[property] = raw_value
             continue
         var expected = definition.type
         var value = _convert_property_value(expected, raw_value)
@@ -540,6 +645,10 @@ func _set_properties(target: Object, properties) -> bool:
             printerr("Invalid value for property '%s' on %s (expected %s)" % [property, target.get_class(), type_string(expected)])
             return false
         target.set(property, value)
+        if expected_properties != null:
+            if expected == TYPE_STRING_NAME or expected >= TYPE_PACKED_BYTE_ARRAY:
+                value = type_convert(value, expected)
+            expected_properties[property] = value
     return true
 
 
@@ -753,12 +862,17 @@ func modify_node(params):
         scene_root.free()
         quit(1)
         return
-    var saved = _set_properties(target, params.properties) and _save_scene_tree(scene_root, path)
+    var expected_properties: Dictionary = {}
+    var saved := _set_properties(target, params.properties, expected_properties)
+    var node_path := str(scene_root.get_path_to(target))
+    saved = saved and _save_verified_node(scene_root, target, path, expected_properties)
     scene_root.free()
     if not saved:
         quit(1)
         return
     print("Node modified successfully in: " + path)
+    _report_scene_write(path, {"checks": ["node", "properties"], "nodePath": node_path,
+        "properties": expected_properties.keys()})
 
 
 func remove_node(params):
@@ -774,13 +888,16 @@ func remove_node(params):
         quit(1)
         return
     var removed_name = target.name
+    var removed_path: NodePath = scene_root.get_path_to(target)
     target.free()
-    var saved = _save_scene_tree(scene_root, path)
+    var saved := _save_scene_tree(scene_root, path, func(_scene: PackedScene, restored: Node) -> String:
+        return "removed node %s is still present" % removed_path if restored.has_node(removed_path) else "")
     scene_root.free()
     if not saved:
         quit(1)
         return
     print("Node '%s' removed successfully from: %s" % [removed_name, path])
+    _report_scene_write(path, {"checks": ["nodeAbsent"], "nodePath": str(removed_path)})
 
 
 func attach_script(params):
@@ -803,12 +920,19 @@ func attach_script(params):
         quit(1)
         return
     target.set_script(script)
-    var saved = target.get_script() == script and _save_scene_tree(scene_root, path)
+    var node_path := str(scene_root.get_path_to(target))
+    if target.get_script() != script:
+        printerr("Failed to attach script: " + script_path)
+        scene_root.free()
+        quit(1)
+        return
+    var saved := _save_verified_node(scene_root, target, path, {})
     scene_root.free()
     if not saved:
         quit(1)
         return
     print("Script '%s' attached successfully to node in: %s" % [script_path, path])
+    _report_scene_write(path, {"checks": ["node", "script"], "nodePath": node_path, "scriptPath": script_path})
 
 # Create a resource file (.tres)
 func create_resource(params):
@@ -933,6 +1057,8 @@ func manage_scene_signals(params):
         quit(1)
         return
 
+    var evidence: Dictionary = {"signalName": signal_name, "changed": true}
+    var verify: Callable
     if action == "add":
         var scene = load(full_path) as PackedScene
         var scene_root = scene.instantiate() if scene != null else null
@@ -955,9 +1081,26 @@ func manage_scene_signals(params):
             scene_root.free()
             quit(1)
             return
+        verify = func(_scene: PackedScene, restored: Node) -> String:
+            var restored_source := restored.get_node_or_null(source_path)
+            var restored_target := restored.get_node_or_null(target_path)
+            if restored_source != null and restored_target != null and _has_persisted_connection(restored_source, signal_name, restored_target, method):
+                return ""
+            return "signal '%s' from %s to %s.%s was not persisted" % [signal_name, source_path, target_path, method]
+        evidence["checks"] = ["connectionPresent"]
+        evidence["sourcePath"] = source_path
+        evidence["targetPath"] = target_path
+        evidence["method"] = method
         if source.is_connected(signal_name, Callable(target, method)):
-            print("Signal connection already exists")
+            var mismatch: String = verify.call(scene, scene_root)
             scene_root.free()
+            if not mismatch.is_empty():
+                printerr("Scene write verification failed for %s: %s" % [full_path, mismatch])
+                quit(1)
+                return
+            evidence["changed"] = false
+            print("Signal connection already exists")
+            _report_scene_write(full_path, evidence)
             return
         scene_root.free()
         var newline = "\r\n" if content.contains("\r\n") else "\n"
@@ -971,19 +1114,32 @@ func manage_scene_signals(params):
                 filters[pair[1]] = params[pair[0]]
         var fragments = PackedStringArray()
         var offset = 0
+        var removed_count := 0
         for tag in _connection_tags(content):
             if not filters.keys().all(func(key): return tag.fields.get(key) == filters[key]):
                 continue
             fragments.append(content.substr(offset, tag.start - offset))
             offset = tag.end
+            removed_count += 1
+        verify = func(scene: PackedScene, _restored: Node) -> String:
+            if _stored_connection_count(scene.get_state(), filters) > 0:
+                return "matching stored signal connections are still present"
+            return ""
+        evidence["checks"] = ["connectionsAbsent"]
+        evidence["removedCount"] = removed_count
         if offset == 0:
+            if not _verify_scene_write(full_path, full_path, verify):
+                quit(1)
+                return
+            evidence["changed"] = false
             print("No matching signal connections")
+            _report_scene_write(full_path, evidence)
             return
         fragments.append(content.substr(offset))
         content = "".join(fragments)
 
     # Replace the original only after the entire updated scene is on disk.
-    var temp_path = full_path + ".%s.%s.tmp" % [OS.get_process_id(), Time.get_ticks_usec()]
+    var temp_path: String = full_path.get_base_dir().path_join(".godot-mcp-%s.tscn" % ResourceUID.create_id())
     file = FileAccess.open(temp_path, FileAccess.WRITE)
     if file == null:
         printerr("Cannot write scene in: " + full_path.get_base_dir())
@@ -991,12 +1147,42 @@ func manage_scene_signals(params):
         return
     var written = file.store_string(content)
     file.close()
+    if written and not _verify_scene_write(temp_path, full_path, verify):
+        DirAccess.remove_absolute(temp_path)
+        quit(1)
+        return
     if not written or DirAccess.rename_absolute(temp_path, full_path) != OK:
         DirAccess.remove_absolute(temp_path)
         printerr("Failed to save signal connections: " + full_path)
         quit(1)
         return
     print("Signal connections saved: " + full_path)
+    _report_scene_write(full_path, evidence)
+
+
+func _has_persisted_connection(source: Node, signal_name: String, target: Node, method: String) -> bool:
+    var expected := Callable(target, method)
+    for connection in source.get_signal_connection_list(signal_name):
+        if connection["flags"] & CONNECT_PERSIST and connection["callable"] == expected:
+            return true
+    return false
+
+
+func _stored_connections(state: SceneState) -> Array[Dictionary]:
+    var connections: Array[Dictionary] = []
+    for index in state.get_connection_count():
+        connections.append({"signal": str(state.get_connection_signal(index)),
+            "from": str(state.get_connection_source(index)), "to": str(state.get_connection_target(index)),
+            "method": str(state.get_connection_method(index))})
+    return connections
+
+
+func _stored_connection_count(state: SceneState, filters: Dictionary) -> int:
+    var count := 0
+    for connection in _stored_connections(state):
+        if filters.keys().all(func(key): return connection.get(key) == filters[key]):
+            count += 1
+    return count
 
 
 func _connection_tags(content: String) -> Array:
@@ -1065,53 +1251,76 @@ func manage_scene_structure(params):
     if scene_root == null:
         quit(1)
         return
-    var saved = _edit_scene_structure(scene_root, params) and _save_scene_tree(scene_root, path)
+    var original_node := _resolve_scene_node(scene_root, params.get("node_path", ""))
+    var previous_path: NodePath = scene_root.get_path_to(original_node) if original_node != null else NodePath()
+    var edited := _edit_scene_structure(scene_root, original_node, params)
+    if edited == null:
+        scene_root.free()
+        quit(1)
+        return
+    var node_path: NodePath = scene_root.get_path_to(edited)
+    var action: String = params.get("action", "rename")
+    var expected_structure: Array = []
+    _scene_node_structure(edited, edited, scene_root.scene_file_path, expected_structure)
+    var saved := _save_scene_tree(scene_root, path, func(_scene: PackedScene, restored: Node) -> String:
+        var restored_node := restored.get_node_or_null(node_path)
+        if restored_node == null:
+            return "expected node %s after %s" % [node_path, action]
+        var restored_structure: Array = []
+        _scene_node_structure(restored_node, restored_node, restored.scene_file_path, restored_structure)
+        if expected_structure != restored_structure:
+            return "the subtree at %s changed while saving" % node_path
+        if previous_path != node_path and restored.has_node(previous_path) != (action == "duplicate"):
+            return "the original node location %s has an unexpected state after %s" % [previous_path, action]
+        return "")
     scene_root.free()
     if not saved:
         quit(1)
         return
     print("Scene structure saved: " + path)
+    _report_scene_write(path, {"checks": ["nodeStructure", "previousNodePath"], "action": action,
+        "nodePath": str(node_path), "previousNodePath": str(previous_path), "nodeCount": expected_structure.size()})
 
 
-func _edit_scene_structure(scene_root: Node, params) -> bool:
+func _edit_scene_structure(scene_root: Node, target: Node, params) -> Node:
     var node_path = params.get("node_path", "")
-    var target = _resolve_scene_node(scene_root, node_path)
     if target == null:
         printerr("Node not found: " + node_path)
-        return false
+        return null
     var action = params.get("action", "rename")
     match action:
         "rename":
             var new_name = params.get("new_name", "")
             if new_name.is_empty() or new_name != new_name.validate_node_name():
                 printerr("Invalid node name: " + new_name)
-                return false
+                return null
             var parent = target.get_parent()
             if parent != null and new_name != target.name and parent.has_node(NodePath(new_name)):
                 printerr("A sibling already has the name: " + new_name)
-                return false
+                return null
             target.name = new_name
             print("Node renamed to '%s'" % target.name)
         "duplicate":
             if target == scene_root:
                 printerr("Cannot duplicate the root node")
-                return false
+                return null
             var dup = target.duplicate()
             if dup == null:
                 printerr("Failed to duplicate node: " + node_path)
-                return false
+                return null
             target.get_parent().add_child(dup, true)
             _set_owner_recursive(dup, scene_root)
             print("Node duplicated: %s (as '%s')" % [node_path, dup.name])
+            return dup
         "move":
             var parent_path = params.get("new_parent_path", "")
             var new_parent = _resolve_scene_node(scene_root, parent_path)
             if parent_path.is_empty() or new_parent == null:
                 printerr("New parent not found: " + parent_path)
-                return false
+                return null
             if target == scene_root or new_parent == target or target.is_ancestor_of(new_parent):
                 printerr("Cannot move the root or move a node into its own subtree")
-                return false
+                return null
             if new_parent != target.get_parent():
                 var previous_owner = target.owner
                 target.owner = null
@@ -1120,11 +1329,11 @@ func _edit_scene_structure(scene_root: Node, params) -> bool:
             print("Node moved: %s -> parent %s (as '%s')" % [node_path, parent_path, target.name])
         _:
             printerr("Unknown manage_scene_structure action: " + action)
-            return false
-    return true
+            return null
+    return target
 
 
-func _resolve_scene_node(scene_root, tool_path):
+func _resolve_scene_node(scene_root: Node, tool_path: String) -> Node:
     if tool_path == "" or tool_path == "root" or tool_path == ".":
         return scene_root
     var p = tool_path

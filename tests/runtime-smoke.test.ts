@@ -26,6 +26,7 @@ function createGame() {
     '@export var resource: Resource',
     'var engine_pid: int = OS.get_process_id()',
     'func _ready() -> void:',
+    '\tpush_error("runtime smoke error")',
     '\tget_tree().create_timer(45.0).timeout.connect(get_tree().quit)',
   ].join('\n'));
 
@@ -46,13 +47,15 @@ function createGame() {
     return JSON.parse(item.text);
   }
 
-  async function launch() {
+  async function launch(waitForBridge = true) {
     await client.connect(transport);
-    const result = await request('run_project', { projectPath, headless: true });
-    expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
-    await expect.poll(async () => JSON.stringify((await request('game_get_scene_tree')).content), {
-      timeout: 15000,
-    }).toContain(sceneName);
+    if (waitForBridge) {
+      expect(await read('run_project', { projectPath, headless: true, waitForBridge })).toMatchObject({ running: true, interactionReady: true });
+    } else {
+      const result = await request('run_project', { projectPath, headless: true });
+      expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+      await expect.poll(async () => JSON.stringify((await request('game_get_scene_tree')).content), { timeout: 15000 }).toContain(sceneName);
+    }
     return (await read('game_get_property', { nodePath, property: 'engine_pid' })).value as number;
   }
   async function close() {
@@ -70,13 +73,20 @@ it.skipIf(!process.env.GODOT_SMOKE_PATH)('controls independent headless games th
   const other = createGame();
   const { nodePath, request, read, projectPath, config } = game;
   try {
-    const [pid, otherPid] = await Promise.all([game.launch(), other.launch()]);
+    const [pid, otherPid] = await Promise.all([game.launch(), other.launch(false)]);
     expect(pid).toBeGreaterThan(0);
     expect(otherPid).toBeGreaterThan(0);
     expect(otherPid).not.toBe(pid);
-    // The injected bridge must compile without GDScript warnings in the user's project.
+    writeFileSync(join(projectPath, 'broken.gd'), 'extends Node\nfunc invalid(\n');
+    const diagnostics = await read('get_project_diagnostics', { projectPath, scriptPaths: ['res://broken.gd'] });
+    expect(diagnostics.import).toMatchObject({ exitCode: 0 });
+    expect(diagnostics.scripts).toMatchObject({ status: 'errors', fileCount: 1, filesWithErrors: 1,
+      diagnostics: expect.arrayContaining([expect.objectContaining({ file: 'res://broken.gd' })]) });
+    expect(diagnostics.runtime).toMatchObject({ status: 'errors', running: true,
+      diagnostics: expect.arrayContaining([expect.objectContaining({ message: 'runtime smoke error', file: 'res://main.gd' })]) });
     const engineErrors: string[] = (await read('get_debug_output', { limit: 500 })).errors;
     expect(engineErrors.filter(line => line.includes('mcp_interaction_server'))).toEqual([]);
+    expect(engineErrors).toContain('ERROR: runtime smoke error');
     expect(await read('game_pause', { paused: true })).toMatchObject({ paused: true });
     const position = { x: 8, y: 3 };
     expect(await read('game_set_property', { nodePath, property: 'position', value: position })).toMatchObject({ value: position });

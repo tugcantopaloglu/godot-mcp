@@ -61,7 +61,7 @@ describe('compact tool mode over MCP', () => {
     const compactTools = (await compact.listTools()).tools;
     const fullTools = (await full.listTools()).tools;
     expect(compactTools.map(tool => tool.name)).toEqual(['godot_catalog', 'godot_call']);
-    expect(fullTools).toHaveLength(159);
+    expect(fullTools).toHaveLength(162);
     const size = (tools: unknown) => JSON.stringify(tools).length;
     expect(size(compactTools)).toBeLessThan(700);
     expect(size(compactTools) / size(fullTools)).toBeLessThan(0.01);
@@ -86,7 +86,7 @@ describe('compact tool mode over MCP', () => {
 
   it('searches names, descriptions and domains, preferring ops that match every word', async () => {
     const names = (result: Result) => text(result).split('\n').map(line => line.split(':')[0]);
-    expect(names(await call(compact, 'godot_catalog', { query: 'validation' }))).toEqual(['validate_script', 'validate_scripts']);
+    expect(names(await call(compact, 'godot_catalog', { query: 'validation' })).sort()).toEqual([...TOOL_DOMAINS.validation].sort());
     expect(names(await call(compact, 'godot_catalog', { query: 'export presets' }))).toEqual(['manage_export_presets']);
     const audio = names(await call(compact, 'godot_catalog', { query: 'Audio' }));
     expect(audio).toEqual(expect.arrayContaining([...TOOL_DOMAINS.audio]));

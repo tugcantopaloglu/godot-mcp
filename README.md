@@ -8,7 +8,7 @@
 [![](https://img.shields.io/badge/TypeScript-3178C6?style=flat&logo=typescript&logoColor=white 'TypeScript')](https://www.typescriptlang.org/)
 [![](https://img.shields.io/badge/License-MIT-red.svg 'MIT License')](https://opensource.org/licenses/MIT)
 
-A comprehensive [Model Context Protocol](https://modelcontextprotocol.io/introduction) (MCP) server that gives AI assistants **full control** over the Godot game engine. **159 tools** spanning networking, 3D/2D rendering, UI controls, audio effects, animation trees, file I/O, runtime code execution, property inspection, scene manipulation, signal management, physics, project creation, and more.
+A comprehensive [Model Context Protocol](https://modelcontextprotocol.io/introduction) (MCP) server that gives AI assistants **full control** over the Godot game engine. **162 tools** spanning networking, 3D/2D rendering, UI controls, audio effects, animation trees, file I/O, runtime code execution, property inspection, scene manipulation, signal management, physics, project creation, and more.
 
 ## Acknowledgments
 
@@ -16,10 +16,17 @@ This project is built upon and extends [godot-mcp](https://github.com/Coding-Sol
 
 ## What's New (Improvements Over Original)
 
-The original godot-mcp provided 20 tools for basic project management and scene creation. This fork extends it to **159 tools** with the following major additions:
+The original godot-mcp provided 20 tools for basic project management and scene creation. This fork extends it to **162 tools** with the following major additions:
+
+### Testing and verification
+
+- `run_project_tests` runs an installed GUT or gdUnit4 suite headlessly and reports test counts, failed assertions, and bounded logs.
+- `lookup_godot_api` looks up classes, methods, properties, and signals from the installed engine's API data offline.
+- `get_project_diagnostics` reports headless import errors, GDScript diagnostics, and retained runtime errors for the requested project.
+- `run_project` accepts `waitForBridge` to confirm the game can answer bridge requests. Headless scene writes check the saved scene before reporting success.
 
 ### New in 3.3
-- **Compact tool mode** - Set `GODOT_MCP_TOOL_MODE=compact` to advertise two tools instead of 159. The full list puts about 80 KB of tool definitions (roughly 20,000 tokens) into a client's context before any work starts, and some clients refuse lists that long. Compact mode takes about 600 characters (roughly 150 tokens), and every operation stays available. It is opt-in: the default tool list is unchanged. See [Reducing Context Use](#reducing-context-use).
+- **Compact tool mode** - Set `GODOT_MCP_TOOL_MODE=compact` to advertise two tools instead of the full list. The full list puts about 80 KB of tool definitions (roughly 20,000 tokens) into a client's context before any work starts, and some clients refuse lists that long. Compact mode takes about 600 characters (roughly 150 tokens), and every operation stays available. It is opt-in: the default tool list is unchanged. See [Reducing Context Use](#reducing-context-use).
 - **Minified JSON responses** - Responses are no longer indented in either mode, since indentation only costs the client context.
 
 ### New in 3.2.2
@@ -230,17 +237,18 @@ For local exports, install the export templates matching your engine in Godot's
 - **PackedArray serialization** - Proper JSON arrays instead of string fallback
 - **Graceful error handling** - Scene read fallback to raw .tscn text on missing dependencies
 
-## All 159 Tools
+## All 162 Tools
 
-### Project Management (8 tools)
+### Project Management (9 tools)
 | Tool | Description |
 |------|-------------|
 | `launch_editor` | Launch Godot editor for a project |
-| `run_project` | Run a Godot project and capture output, optionally with `headless: true` |
+| `run_project` | Run a Godot project, capture output, and optionally wait for the bridge |
 | `stop_project` | Stop the running project |
 | `get_debug_output` | Get new console output and errors since the last call |
 | `get_godot_version` | Get installed Godot version |
 | `import_project_assets` | Run a headless Godot editor import and refresh the project cache |
+| `lookup_godot_api` | Search version-matched engine API signatures and documentation offline |
 | `list_projects` | Find Godot projects in a directory |
 | `get_project_info` | Get project metadata |
 
@@ -454,7 +462,7 @@ For local exports, install the export templates matching your engine in Godot's
 | `game_audio_bus_layout` | Create/remove/reorder audio buses and routing |
 | `game_audio_spatial` | Configure AudioStreamPlayer3D spatial properties |
 
-### Editor & Project Tools (14 tools)
+### Editor & Project Tools (16 tools)
 | Tool | Description |
 |------|-------------|
 | `rename_file` | Rename or move a file within the project |
@@ -462,6 +470,8 @@ For local exports, install the export templates matching your engine in Godot's
 | `create_script` | Create a GDScript file from a template |
 | `validate_script` | Check a GDScript file for syntax/type errors (headless) |
 | `validate_scripts` | Batch-check GDScript files (git-changed by default, or all) |
+| `get_project_diagnostics` | Collect import, GDScript, and retained runtime errors |
+| `run_project_tests` | Run a headless GUT or gdUnit4 suite and report results |
 | `manage_scene_signals` | List/add/remove signal connections in .tscn files |
 | `manage_layers` | List/set named layer definitions in project |
 | `manage_plugins` | List/enable/disable editor plugins |
@@ -690,9 +700,35 @@ before, one page per stream, and keeps its own read position apart from
 pass `outputCursor: 0` or `errorCursor: 0` to reread the retained lines. `limit`
 sets the page size per stream. `stop_project` returns the unread lines the same way.
 
-After `run_project`, poll `get_debug_output` until `interactionConnected` is true
-before sending game commands. If the game exits, `running` becomes false and
-`exitCode` and `signal` record how it stopped. Logs remain available until the next run.
+Pass `waitForBridge: true` to `run_project` to wait until the game bridge answers
+a request. The default deadline is 10 seconds. Set `bridgeTimeoutMs` to an integer
+from 1,000 to 30,000 to override it. If readiness times out while Godot is still
+running, the response reports the timeout and the game remains available to inspect
+or stop. With the default launch behavior, poll `get_debug_output` until
+`interactionConnected` is true before sending game commands. If the game exits,
+`running` becomes false and `exitCode` and `signal` record how it stopped.
+Logs remain available until the next run.
+
+Use `get_project_diagnostics` with `projectPath` to run an import, check changed
+GDScript files in a Git checkout, and read retained errors from the latest run of
+that project. Outside Git it checks all scripts by default. Pass `scriptPaths` for
+up to 60 specific files, `scope: "all"` for a project-wide check, or
+`importProject: false` to use the existing import cache. Each source reports its
+status and up to `limit` diagnostic entries, with a default of 10. The call uses
+its own view of the runtime logs and leaves the regular log cursors available.
+
+### Testing and API lookup
+
+Install GUT or gdUnit4 in the Godot project, then call `run_project_tests` with
+`projectPath`. Pass `framework: "gut"` or `framework: "gdunit4"` if both are
+installed. `testPaths` narrows the run to project-relative files or directories.
+The default timeout covers both import and testing and can be set with `timeoutMs`.
+Read `status`, the test counts, and failure details to determine the outcome.
+
+Call `lookup_godot_api` with a `query` such as `Node.add_child` or `Vector2`.
+Use `className` for a type-specific search that includes inherited members,
+or `kind` to filter classes, methods, properties, or signals. The response
+identifies the engine version used for the lookup.
 
 ### Contributor validation
 
@@ -804,4 +840,4 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 ## Credits
 
 - **Original project**: [godot-mcp](https://github.com/Coding-Solo/godot-mcp) by [Solomon Elias (Coding-Solo)](https://github.com/Coding-Solo) - provided the foundational MCP server architecture, headless operations system, and TCP interaction framework
-- **Extended by**: [Tugcan Topaloglu](https://github.com/tugcantopaloglu) - extended to 159 tools covering networking, 3D/2D rendering, UI controls, audio effects, animation trees, file I/O, runtime code execution, node manipulation, signals, project creation, camera control, physics, and comprehensive type conversion
+- **Extended by**: [Tugcan Topaloglu](https://github.com/tugcantopaloglu) - extended to 162 tools covering networking, 3D/2D rendering, UI controls, audio effects, animation trees, file I/O, runtime code execution, node manipulation, signals, project creation, camera control, physics, and comprehensive type conversion

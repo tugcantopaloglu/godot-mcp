@@ -13,6 +13,11 @@ export const PARAMETER_MAPPINGS: Record<string, string> = {
   'max_results': 'maxResults',
   'output_cursor': 'outputCursor',
   'error_cursor': 'errorCursor',
+  'wait_for_bridge': 'waitForBridge',
+  'bridge_timeout_ms': 'bridgeTimeoutMs',
+  'test_paths': 'testPaths',
+  'timeout_ms': 'timeoutMs',
+  'import_project': 'importProject',
   'scene_path': 'scenePath',
   'root_node_type': 'rootNodeType',
   'parent_node_path': 'parentNodePath',
@@ -247,17 +252,27 @@ export interface ScriptDiagnostic {
   line?: number;
 }
 
-export function parseGodotScriptDiagnostics(output: string): ScriptDiagnostic[] {
-  const lines = (output || '').split(/\r?\n/);
+export const GODOT_ROOT_CERTIFICATE_ERROR = 'ERROR: Failed to read the root certificate store.';
+
+export function parseGodotScriptDiagnostics(output: string | readonly string[], includeEngineErrors = false): ScriptDiagnostic[] {
+  const lines = typeof output === 'string' ? output.split(/\r?\n/) : output;
   const diagnostics: ScriptDiagnostic[] = [];
   const locRe = /\((res:\/\/.+):(\d+)\)/;
   for (let i = 0; i < lines.length; i++) {
-    const m = lines[i].match(/SCRIPT ERROR:\s*(.+?)\s*$/);
+    const lineText = lines[i];
+    if (includeEngineErrors && lineText.trimEnd() === GODOT_ROOT_CERTIFICATE_ERROR) continue;
+    const m = lineText.match(includeEngineErrors ? /^(?:SCRIPT )?ERROR:\s*(.+?)\s*$/ : /SCRIPT ERROR:\s*(.+?)\s*$/);
     if (!m) continue;
     const message = m[1].replace(/^Parse Error:\s*/, '');
     let file: string | undefined;
     let line: number | undefined;
-    for (const j of [i + 1, i]) {
+    const locationLines = [i + 1, i];
+    if (includeEngineErrors) {
+      for (let j = i + 2; j < lines.length && /^\s+(?:GDScript backtrace|\[\d+\]\s)/.test(lines[j]); j++) {
+        locationLines.push(j);
+      }
+    }
+    for (const j of locationLines) {
       if (j >= lines.length) continue;
       const loc = lines[j].match(locRe);
       if (loc) {

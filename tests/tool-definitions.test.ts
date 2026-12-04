@@ -8,6 +8,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const ALL_TOOL_NAMES = [
   'launch_editor', 'run_project', 'get_debug_output', 'stop_project',
   'get_godot_version', 'import_project_assets', 'list_projects', 'get_project_info', 'create_scene',
+  'lookup_godot_api', 'run_project_tests', 'get_project_diagnostics',
   'add_node', 'load_sprite', 'export_mesh_library', 'save_scene',
   'get_uid', 'update_project_uids', 'game_screenshot', 'game_click',
   'game_key_press', 'game_mouse_move', 'game_get_ui', 'game_get_scene_tree',
@@ -71,8 +72,8 @@ beforeAll(() => {
 });
 
 describe('Tool definitions', () => {
-  it('defines exactly 159 tools', () => {
-    expect(ALL_TOOL_NAMES).toHaveLength(159);
+  it('defines exactly 162 tools', () => {
+    expect(ALL_TOOL_NAMES).toHaveLength(162);
   });
 
   it('all tool names are unique', () => {

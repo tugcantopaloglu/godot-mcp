@@ -19,11 +19,11 @@ export const CALL_TOOL = 'godot_call';
 
 // Every operation belongs to exactly one domain. tests/compact-mode.test.ts fails when one is missing.
 export const TOOL_DOMAINS: Record<string, readonly string[]> = {
-  core: ['launch_editor', 'run_project', 'get_debug_output', 'stop_project', 'get_godot_version', 'list_projects', 'get_project_info'],
+  core: ['launch_editor', 'run_project', 'get_debug_output', 'stop_project', 'get_godot_version', 'lookup_godot_api', 'list_projects', 'get_project_info'],
   project: ['create_project', 'create_csharp_script', 'import_project_assets', 'read_project_settings', 'modify_project_settings', 'list_project_files', 'manage_autoloads', 'manage_input_map', 'manage_export_presets', 'export_project', 'manage_layers', 'manage_plugins', 'set_main_scene', 'manage_ci_pipeline', 'manage_docker_export'],
   scene: ['create_scene', 'add_node', 'load_sprite', 'export_mesh_library', 'save_scene', 'get_uid', 'update_project_uids', 'read_scene', 'modify_scene_node', 'remove_scene_node', 'attach_script', 'create_resource', 'manage_scene_signals', 'manage_scene_structure'],
   filesystem: ['read_file', 'write_file', 'delete_file', 'create_directory', 'rename_file', 'search_project_text', 'manage_resource', 'create_script', 'manage_shader', 'manage_theme_resource', 'manage_translations'],
-  validation: ['validate_script', 'validate_scripts'],
+  validation: ['validate_script', 'validate_scripts', 'get_project_diagnostics', 'run_project_tests'],
   runtime: ['game_screenshot', 'game_click', 'game_key_press', 'game_mouse_move', 'game_get_ui', 'game_get_scene_tree', 'game_eval', 'game_pause', 'game_performance', 'game_wait', 'game_get_errors', 'game_get_logs', 'game_serialize_state', 'game_resource'],
   node: ['game_get_property', 'game_set_property', 'game_call_method', 'game_get_node_info', 'game_instantiate_scene', 'game_remove_node', 'game_change_scene', 'game_reparent_node', 'game_get_nodes_in_group', 'game_find_nodes_by_class', 'game_spawn_node', 'game_manage_group', 'game_create_timer', 'game_script', 'game_process_mode'],
   input: ['game_key_hold', 'game_key_release', 'game_scroll', 'game_mouse_drag', 'game_gamepad', 'game_touch', 'game_input_state', 'game_input_action'],

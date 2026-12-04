@@ -31,6 +31,8 @@ import { appendBoundedLines, readLogPage } from './logs.js';
 import { addInputEvent, configSections, exportPresets, reindexPresets, writeConfigFile } from './project-config.js';
 import { readFileText } from './file-lines.js';
 import { searchProjectText, SOURCE_EXTENSIONS } from './project-search.js';
+import { lookupGodotApi } from './godot-api.js';
+import { runProjectTests } from './project-tests.js';
 import { CALL_TOOL, CATALOG_TOOL, COMPACT_TOOLS, ToolCatalog, parseToolMode, type ToolMode } from './tool-catalog.js';
 
 import {
@@ -49,8 +51,10 @@ import {
   toDotnetIdentifier,
   isValidCsharpIdentifier,
   parseGodotScriptDiagnostics,
+  GODOT_ROOT_CERTIFICATE_ERROR,
   collectGdPaths,
   type OperationParams,
+  type ScriptDiagnostic,
 } from './utils.js';
 
 // Check if debug mode is enabled
@@ -81,12 +85,14 @@ function isCliEntry(entryPath: string | undefined): boolean {
  * Interface representing a running Godot process
  */
 interface GodotOutput {
+  projectPath: string;
   output: string[];
   errors: string[];
   outputOffset: number;
   errorOffset: number;
   exitCode: number | null;
   signal: NodeJS.Signals | null;
+  stopRequested: boolean;
 }
 
 interface GodotProcess extends GodotOutput {
@@ -95,6 +101,16 @@ interface GodotProcess extends GodotOutput {
   connectionAbort: AbortController;
   port: number;
   cleanupError?: Error;
+}
+
+interface ProjectScriptCheck {
+  scriptPath: string;
+  checked: boolean;
+  valid?: boolean;
+  errorCount?: number;
+  errors?: ScriptDiagnostic[];
+  error?: string;
+  hint?: string;
 }
 
 async function availableInteractionPort(preferred: number): Promise<number> {
@@ -526,25 +542,24 @@ export class GodotServer {
   /**
    * Connect to the game's TCP interaction server with retries
    */
-  private async connectToGame(run: GodotProcess): Promise<void> {
+  private async connectToGame(run: GodotProcess, timeoutMs?: number): Promise<boolean> {
     const { signal } = run.connectionAbort;
-    await delay(2000, undefined, { signal, ref: false });
-
-    const maxAttempts = 10;
+    const deadline = performance.now() + (timeoutMs ?? 7000);
+    if (timeoutMs === undefined) await delay(2000, undefined, { signal, ref: false });
     const retryDelay = 500;
 
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    for (let attempt = 1; performance.now() < deadline; attempt++) {
       if (this.activeProcess !== run || signal.aborted) {
         this.logDebug('Game process no longer running, aborting connection');
-        return;
+        return false;
       }
 
       try {
-        await new Promise<void>((resolve, reject) => {
+        return await new Promise<boolean>((resolve, reject) => {
           const socket = createConnection({ host: '127.0.0.1', port: run.port, signal }, () => {
             if (this.activeProcess !== run || signal.aborted) {
               socket.destroy();
-              resolve();
+              resolve(false);
               return;
             }
             this.gameConnection.socket = socket;
@@ -586,7 +601,7 @@ export class GodotServer {
               this.logDebug(`Game interaction socket error: ${err.message}`);
             });
 
-            resolve();
+            resolve(true);
           });
 
           socket.on('error', (err: Error) => {
@@ -594,15 +609,16 @@ export class GodotServer {
           });
         });
 
-        // Successfully connected
-        return;
       } catch (err) {
-        this.logDebug(`Connection attempt ${attempt}/${maxAttempts} failed, retrying in ${retryDelay}ms...`);
-        if (attempt < maxAttempts) await delay(retryDelay, undefined, { signal, ref: false });
+        if (signal.aborted) return false;
+        this.logDebug(`Connection attempt ${attempt} failed: ${err}`);
+        const remaining = deadline - performance.now();
+        if (remaining > 0) await delay(Math.min(retryDelay, remaining), undefined, { signal, ref: false });
       }
     }
 
-    console.error(`[SERVER] Failed to connect to game interaction server after ${maxAttempts} attempts`);
+    console.error('[SERVER] Game interaction server did not connect before the deadline');
+    return false;
   }
 
   /**
@@ -689,6 +705,7 @@ export class GodotServer {
   }
 
   private async terminateProject(run: GodotProcess): Promise<void> {
+    run.stopRequested = true;
     run.connectionAbort.abort();
     this.disconnectFromGame();
     const child = run.process;
@@ -978,6 +995,8 @@ export class GodotServer {
                 type: 'boolean',
                 description: 'Run without a display or audio output (default false)',
               },
+              waitForBridge: { type: 'boolean', description: 'Wait for the running game bridge to answer before returning' },
+              bridgeTimeoutMs: { type: 'integer', minimum: 1000, maximum: 30000, description: 'Bridge readiness deadline in milliseconds, default 10000' },
             },
             required: ['projectPath'],
           },
@@ -1011,6 +1030,50 @@ export class GodotServer {
             type: 'object',
             properties: {},
             required: [],
+          },
+        },
+        {
+          name: 'lookup_godot_api',
+          description: 'Search the installed Godot engine API and docs offline',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              query: { type: 'string', minLength: 1, maxLength: 160, description: 'Type or member name, for example Node.add_child' },
+              kind: { type: 'string', enum: ['class', 'method', 'property', 'signal'], description: 'Filter by symbol kind' },
+              className: { type: 'string', minLength: 1, maxLength: 128, description: 'Restrict the lookup to this type and its inherited members' },
+              limit: { type: 'integer', minimum: 1, maximum: 25, description: 'Result limit, default 10' },
+            },
+            required: ['query'],
+          },
+        },
+        {
+          name: 'run_project_tests',
+          description: 'Run headless Godot project tests and summarize the results',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: { type: 'string', description: 'Godot project path' },
+              framework: { type: 'string', enum: ['auto', 'gut', 'gdunit4'], description: 'Installed test framework, default auto' },
+              testPaths: { type: 'array', minItems: 1, maxItems: 32, items: { type: 'string' }, description: 'Project-relative test files or directories' },
+              timeoutMs: { type: 'integer', minimum: 1000, maximum: 600000, description: 'Total import and test time in milliseconds, default 120000' },
+              importProject: { type: 'boolean', description: 'Refresh the Godot import cache first, default true' },
+            },
+            required: ['projectPath'],
+          },
+        },
+        {
+          name: 'get_project_diagnostics',
+          description: 'Check Godot import and scripts and summarize matching runtime errors',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: { type: 'string', description: 'Godot project path' },
+              importProject: { type: 'boolean', description: 'Run a headless import before checking scripts, default true' },
+              scope: { type: 'string', enum: ['changed', 'all'], description: 'GDScript scope, default changed in Git and all outside Git' },
+              scriptPaths: { type: 'array', minItems: 1, maxItems: 60, items: { type: 'string' }, description: 'Project-relative GDScript files to check instead of scope' },
+              limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum diagnostics per source, default 10' },
+            },
+            required: ['projectPath'],
           },
         },
         {
@@ -3523,6 +3586,12 @@ export class GodotServer {
         return await this.handleStopProject();
       case 'get_godot_version':
         return await this.handleGetGodotVersion();
+      case 'lookup_godot_api':
+        return await this.handleLookupGodotApi(toolArgs);
+      case 'run_project_tests':
+        return await this.handleRunProjectTests(toolArgs);
+      case 'get_project_diagnostics':
+        return await this.handleGetProjectDiagnostics(toolArgs);
       case 'list_projects':
         return await this.handleListProjects(toolArgs);
       case 'get_project_info':
@@ -3925,61 +3994,104 @@ export class GodotServer {
    * @param args Tool arguments
    */
   private async handleRunProject(args: any) {
-    return this.withProjectChange(() => this.startProject(normalizeParameters(args || {})));
+    const options = normalizeParameters(args || {});
+    const started = await this.withProjectChange(() => this.startProject(options));
+    if ('error' in started) return createErrorResponse(started.error);
+    if (!options.waitForBridge) return { content: [{ type: 'text', text: started.message }] };
+
+    const { run, connection, deadline } = started;
+    const wait = new AbortController();
+    const remaining = () => Math.max(0, Math.ceil(deadline - performance.now()));
+    const readiness = async () => {
+      if (!(await connection) || this.activeProcess !== run || remaining() === 0) return false;
+      try {
+        const response = await this.sendGameCommand('get_performance', {}, remaining());
+        return this.activeProcess === run && this.gameConnection.connected && response?.success === true && typeof response.fps === 'number';
+      } catch {
+        return false;
+      }
+    };
+    try {
+      const ready = await Promise.race([readiness(), run.closed.then(() => false), delay(remaining(), false, { signal: wait.signal, ref: false })]);
+      const running = this.activeProcess === run && !run.connectionAbort.signal.aborted && run.process.exitCode === null && run.process.signalCode === null;
+      const interactionReady = ready && running;
+      const result = {
+        running,
+        interactionReady,
+        port: run.port,
+        exitCode: run.process.exitCode,
+        signal: run.process.signalCode,
+        ...(interactionReady ? {} : { error: running ? 'The Godot game is running, but its bridge did not become ready. Check get_debug_output or stop_project.' : 'The Godot run ended before its bridge became ready. Check get_debug_output.' }),
+      };
+      return { content: [{ type: 'text', text: JSON.stringify(result) }], isError: !interactionReady };
+    } finally {
+      wait.abort();
+    }
   }
 
-  private async startProject(args: any) {
-    if (this.shuttingDown) return createErrorResponse('The server is shutting down.');
-    if (!args.projectPath || !validatePath(args.projectPath)) return createErrorResponse('Invalid project path.');
+  private async startProject(args: OperationParams): Promise<
+    { run: GodotProcess; connection: Promise<boolean>; deadline: number; message: string } | { error: string }
+  > {
+    if (this.shuttingDown) return { error: 'The server is shutting down.' };
+    if (!args.projectPath || !validatePath(args.projectPath)) return { error: 'Invalid project path.' };
     if (!isPathWithinAllowedRoots(args.projectPath, ALLOWED_PROJECT_ROOTS)) {
-      return createErrorResponse('Project path is outside the allowed roots (GODOT_MCP_ALLOWED_DIRS).');
+      return { error: 'Project path is outside the allowed roots (GODOT_MCP_ALLOWED_DIRS).' };
     }
     if (!existsSync(join(args.projectPath, 'project.godot'))) {
-      return createErrorResponse('Not a valid Godot project: ' + args.projectPath);
+      return { error: 'Not a valid Godot project: ' + args.projectPath };
     }
     if (args.headless !== undefined && typeof args.headless !== 'boolean') {
-      return createErrorResponse('headless must be a boolean.');
+      return { error: 'headless must be a boolean.' };
+    }
+    if (args.waitForBridge !== undefined && typeof args.waitForBridge !== 'boolean') {
+      return { error: 'waitForBridge must be a boolean.' };
+    }
+    const bridgeTimeoutMs = args.bridgeTimeoutMs === undefined ? 10000 : args.bridgeTimeoutMs;
+    if (!Number.isInteger(bridgeTimeoutMs) || bridgeTimeoutMs < 1000 || bridgeTimeoutMs > 30000) {
+      return { error: 'bridgeTimeoutMs must be an integer from 1000 to 30000.' };
     }
 
     const cmdArgs = ['-d', '--path', args.projectPath];
     if (args.headless) cmdArgs.push('--headless');
     if (args.scene) {
-      if (!validatePath(args.scene)) return createErrorResponse('Invalid scene path.');
+      if (!validatePath(args.scene)) return { error: 'Invalid scene path.' };
       cmdArgs.push(resolve(args.projectPath, args.scene.replace(/^res:\/\//, '')));
     }
 
     try {
       if (!this.godotPath) await this.detectGodotPath();
-      if (!this.godotPath) return createErrorResponse('Could not find a valid Godot executable path.');
+      if (!this.godotPath) return { error: 'Could not find a valid Godot executable path.' };
       if (this.activeProcess) await this.terminateProject(this.activeProcess);
       if (this.interactionAutoload) this.removeInteractionServer(this.interactionAutoload.projectPath);
 
-      this.injectInteractionServer(args.projectPath);
-      let port: number;
+      const projectPath = realpathSync(args.projectPath);
+      this.injectInteractionServer(projectPath);
       try {
-        port = await availableInteractionPort(this.interactionAutoload ? 0 : this.INTERACTION_PORT);
+        const port = await availableInteractionPort(this.interactionAutoload ? 0 : this.INTERACTION_PORT);
         const child = spawn(this.engineExecutable(), cmdArgs, {
           stdio: 'pipe',
           env: { ...process.env, GODOT_MCP_PORT: String(port) },
         });
-        const run = this.trackProject(child, args.projectPath, port);
+        const run = this.trackProject(child, projectPath, port);
         try {
           await once(child, 'spawn');
         } catch (error) {
           await run.closed;
           throw error;
         }
-        this.connectToGame(run).catch(error => {
+        const deadline = performance.now() + bridgeTimeoutMs;
+        const connection = this.connectToGame(run, args.waitForBridge ? bridgeTimeoutMs : undefined).catch(error => {
           if (!run.connectionAbort.signal.aborted) this.logDebug('Game connection failed: ' + error);
+          return false;
         });
+        const message = `Godot project started in debug mode. Use get_debug_output to see output. Game interaction server connecting on port ${port}...`;
+        return { run, connection, deadline, message };
       } catch (error) {
-        this.removeInteractionServer(args.projectPath);
+        this.removeInteractionServer(projectPath);
         throw error;
       }
-      const message = `Godot project started in debug mode. Use get_debug_output to see output. Game interaction server connecting on port ${port}...`;
-      return { content: [{ type: 'text', text: message }] };
     } catch (error) {
-      return createErrorResponse('Failed to run Godot project: ' + (error instanceof Error ? error.message : String(error)));
+      return { error: 'Failed to run Godot project: ' + (error instanceof Error ? error.message : String(error)) };
     }
   }
 
@@ -3996,8 +4108,8 @@ export class GodotServer {
 
   private trackProject(child: ChildProcessWithoutNullStreams, projectPath: string, port: number): GodotProcess {
     const run: GodotProcess = {
-      process: child, port, output: [], errors: [], outputOffset: 0, errorOffset: 0,
-      exitCode: null, signal: null, connectionAbort: new AbortController(),
+      process: child, projectPath, port, output: [], errors: [], outputOffset: 0, errorOffset: 0,
+      exitCode: null, signal: null, stopRequested: false, connectionAbort: new AbortController(),
       closed: new Promise<void>(resolveClosed => {
         child.once('close', (code, signal) => {
           run.exitCode = code;
@@ -4006,8 +4118,8 @@ export class GodotServer {
             run.connectionAbort.abort();
             this.disconnectFromGame();
             this.activeProcess = null;
-            const { output, errors, outputOffset, errorOffset, exitCode } = run;
-            this.lastOutput = { output, errors, outputOffset, errorOffset, exitCode, signal };
+            const { output, errors, outputOffset, errorOffset, exitCode, stopRequested } = run;
+            this.lastOutput = { projectPath, output, errors, outputOffset, errorOffset, exitCode, signal, stopRequested };
             try {
               this.removeInteractionServer(projectPath);
             } catch (error) {
@@ -5108,6 +5220,100 @@ export class GodotServer {
     }
   }
 
+  private async handleLookupGodotApi(args: OperationParams = {}) {
+    const { query, kind, className, limit } = normalizeParameters(args);
+    try {
+      if (!this.godotPath) await this.detectGodotPath();
+      if (!this.godotPath) return createErrorResponse('Could not find a valid Godot executable path.');
+      const result = await lookupGodotApi(this.engineExecutable(), { query, kind, className, limit });
+      return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+    } catch (error) {
+      return createErrorResponse(`Godot API lookup failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private async handleRunProjectTests(args: OperationParams = {}) {
+    const options = normalizeParameters(args);
+    if (typeof options.projectPath !== 'string' || !validatePath(options.projectPath)) return createErrorResponse('Invalid projectPath.');
+    try {
+      if (!this.godotPath) await this.detectGodotPath();
+      if (!this.godotPath) return createErrorResponse('Could not find a valid Godot executable path.');
+      const result = await runProjectTests({ ...options, projectPath: options.projectPath }, this.engineExecutable(), ALLOWED_PROJECT_ROOTS);
+      const isError = !['passed', 'failed', 'no_tests'].includes(result.status);
+      return { content: [{ type: 'text', text: JSON.stringify(result) }], isError };
+    } catch (error) {
+      return createErrorResponse(`Godot test run failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private async handleGetProjectDiagnostics(args: OperationParams = {}) {
+    const { projectPath, scope, scriptPaths, importProject = true, limit = 10 } = normalizeParameters(args);
+    if (typeof projectPath !== 'string' || !validatePath(projectPath)) return createErrorResponse('Invalid projectPath.');
+    if (typeof importProject !== 'boolean') return createErrorResponse('importProject must be a boolean.');
+    if (!Number.isInteger(limit) || limit < 1 || limit > 50) return createErrorResponse('limit must be an integer from 1 to 50.');
+    if (scope !== undefined && scope !== 'changed' && scope !== 'all') return createErrorResponse('scope must be "changed" or "all".');
+    if (scriptPaths !== undefined && (!Array.isArray(scriptPaths) || scriptPaths.length < 1 || scriptPaths.length > 60 || !scriptPaths.every(path => typeof path === 'string' && path.length > 0))) {
+      return createErrorResponse('scriptPaths must contain 1 to 60 nonempty paths.');
+    }
+
+    const summarize = (diagnostics: ScriptDiagnostic[], truncated = false, diagnosticCount = diagnostics.length) => {
+      const picked = diagnostics.slice(0, limit);
+      return {
+        diagnosticCount,
+        diagnostics: picked.map(({ message, file, line }) => ({ message: message.slice(0, 800), file: file?.slice(0, 1024), line })),
+        truncated: truncated || diagnosticCount > limit || picked.some(({ message, file }) => message.length > 800 || (file?.length ?? 0) > 1024),
+      };
+    };
+    try {
+      if (!statSync(join(projectPath, 'project.godot'), { throwIfNoEntry: false })?.isFile()) return createErrorResponse(`Not a valid Godot project: ${projectPath}`);
+      if (!this.godotPath) await this.detectGodotPath();
+      if (!this.godotPath) return createErrorResponse('Could not find a valid Godot executable path.');
+      const canonical = realpathSync(projectPath);
+      let imported;
+      if (importProject) {
+        try {
+          const result = await this.importProjectAssets(canonical);
+          const diagnostics = parseGodotScriptDiagnostics(result.stderr, true).concat(parseGodotScriptDiagnostics(result.stdout, true));
+          imported = { status: result.error || diagnostics.length ? 'errors' : 'ok', exitCode: result.exitCode, signal: result.signal, error: result.error, ...summarize(diagnostics, result.outputTruncated) };
+        } catch (error) {
+          imported = { status: 'unavailable', error: error instanceof Error ? error.message : String(error) };
+        }
+      } else {
+        imported = { status: 'skipped' };
+      }
+
+      const checks = await this.checkProjectScripts({ projectPath: canonical, scope, scriptPaths }, limit, scope === undefined);
+      const scripts = 'error' in checks ? { status: 'unavailable', error: checks.error } : {
+        status: checks.filesWithErrors > 0 ? 'errors' : checks.allValid ? 'ok' : 'incomplete',
+        scope: checks.scope,
+        fileCount: checks.fileCount,
+        filesWithErrors: checks.filesWithErrors,
+        ...summarize(checks.results.flatMap(result => {
+          if (!result.checked) return [{ file: result.scriptPath, message: result.error ?? 'Script check did not complete.' }];
+          return (result.errors ?? []).map(diagnostic => ({ ...diagnostic, file: diagnostic.file ?? result.scriptPath }));
+        }), false, checks.results.reduce((count, result) => count + (result.errorCount ?? Number(!result.checked)), 0)),
+      };
+
+      const run = this.activeProcess ?? this.lastOutput;
+      let runtime;
+      if (run?.projectPath === canonical) {
+        const diagnostics = parseGodotScriptDiagnostics(run.errors, true).concat(parseGodotScriptDiagnostics(run.output, true));
+        runtime = {
+          status: diagnostics.length > 0 || (!run.stopRequested && (run.signal !== null || (run.exitCode !== null && run.exitCode !== 0))) ? 'errors' : 'ok',
+          running: run === this.activeProcess,
+          exitCode: run.exitCode,
+          signal: run.signal,
+          ...summarize(diagnostics, run.errorOffset > 0 || run.outputOffset > 0),
+        };
+      } else {
+        runtime = { status: 'unavailable', reason: 'No retained run for this project.' };
+      }
+      return { content: [{ type: 'text', text: JSON.stringify({ import: imported, scripts, runtime }) }] };
+    } catch (error) {
+      return createErrorResponse(`Project diagnostics failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   private importProjectAssets(projectPath: string) {
     const path = realpathSync(projectPath);
     let pending = this.activeImports.get(path);
@@ -5126,7 +5332,7 @@ export class GodotServer {
     let outputTruncated = false;
     let engineError = false;
     // An offline Windows certificate store can log this even on successful imports.
-    const unrelatedError = 'ERROR: Failed to read the root certificate store.';
+    const unrelatedError = GODOT_ROOT_CERTIFICATE_ERROR;
     function hasImportError(text: string, final: boolean) {
       for (const match of text.matchAll(/^(?:SCRIPT )?ERROR:[^\r\n]*/gm)) {
         const line = match[0].trimEnd();
@@ -5139,7 +5345,7 @@ export class GodotServer {
     for (const stream of ['stdout', 'stderr'] as const) {
       child[stream].setEncoding('utf8').on('data', (chunk: string) => {
         const combined = output[stream] + chunk;
-        if (stream === 'stderr' && hasImportError(combined, false)) engineError = true;
+        if (hasImportError(combined, false)) engineError = true;
         if (combined.length > 8192) outputTruncated = true;
         output[stream] = combined.slice(-8192);
       });
@@ -5149,7 +5355,7 @@ export class GodotServer {
     if (child.killed) error = 'Godot import timed out after 120 seconds.';
     else if (signal) error = `Godot import terminated by ${signal}.`;
     else if (exitCode !== 0) error = `Godot import exited with code ${exitCode}.`;
-    else if (engineError || hasImportError(output.stderr, true)) error = 'Godot reported errors during import.';
+    else if (engineError || hasImportError(output.stderr, true) || hasImportError(output.stdout, true)) error = 'Godot reported errors during import.';
     return { exitCode, signal, ...output, outputTruncated, error };
   }
 
@@ -6586,13 +6792,13 @@ export class GodotServer {
     };
   }
 
-  private async listChangedGdFiles(projectPath: string): Promise<{ files?: string[]; error?: string }> {
+  private async listChangedGdFiles(projectPath: string): Promise<{ files?: string[]; error?: string; unavailable?: boolean }> {
     const git = (gitArgs: string[]) =>
       execFileAsync('git', ['-c', 'core.quotepath=false', '-C', projectPath, ...gitArgs], { timeout: 15000, maxBuffer: 16 * 1024 * 1024 });
     try {
       await git(['rev-parse', '--is-inside-work-tree']);
     } catch {
-      return { error: 'Not a git repository (or git is unavailable). Use scope: "all" or pass scriptPaths.' };
+      return { error: 'Not a git repository (or git is unavailable). Use scope: "all" or pass scriptPaths.', unavailable: true };
     }
     try {
       const outputs = await Promise.all([
@@ -6639,7 +6845,14 @@ export class GodotServer {
       await this.detectGodotPath();
       if (!this.godotPath) return createErrorResponse('Could not find a valid Godot executable path');
     }
+    const result = await this.checkProjectScripts(args);
+    if ('error' in result) return createErrorResponse(result.error);
+    return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+  }
 
+  private async checkProjectScripts(args: OperationParams, diagnosticLimit?: number, fallbackToAll = false): Promise<
+    { scope: string; fileCount: number; filesWithErrors: number; allValid: boolean; results: ProjectScriptCheck[] } | { error: string }
+  > {
     let scope: string;
     let candidates: string[];
     const explicit = Array.isArray(args.scriptPaths) && args.scriptPaths.length > 0;
@@ -6647,18 +6860,23 @@ export class GodotServer {
       scope = 'explicit';
       candidates = args.scriptPaths.map((p: any) => String(p));
     } else if (args.scope === undefined || args.scope === 'changed') {
-      scope = 'changed';
       const changed = await this.listChangedGdFiles(args.projectPath);
-      if (changed.error) return createErrorResponse(changed.error);
-      candidates = changed.files!;
+      if (changed.unavailable && fallbackToAll) {
+        scope = 'all';
+        candidates = this.listAllGdFiles(args.projectPath);
+      } else {
+        if (changed.error) return { error: changed.error };
+        scope = 'changed';
+        candidates = changed.files!;
+      }
     } else if (args.scope === 'all') {
       scope = 'all';
       candidates = this.listAllGdFiles(args.projectPath);
     } else {
-      return createErrorResponse(`Invalid scope "${args.scope}". Use "changed" or "all", or pass scriptPaths.`);
+      return { error: `Invalid scope "${args.scope}". Use "changed" or "all", or pass scriptPaths.` };
     }
 
-    const results: any[] = [];
+    const results: ProjectScriptCheck[] = [];
     let filesWithErrors = 0;
     const toCheck: string[] = [];
     for (const rel of candidates) {
@@ -6680,7 +6898,7 @@ export class GodotServer {
 
     const MAX_BATCH = 60;
     if (toCheck.length > MAX_BATCH)
-      return createErrorResponse(`Too many scripts to validate (${toCheck.length} > ${MAX_BATCH}). Narrow the scope or pass an explicit scriptPaths list.`);
+      return { error: `Too many scripts to validate (${toCheck.length} > ${MAX_BATCH}). Narrow the scope or pass an explicit scriptPaths list.` };
 
     for (const rel of toCheck) {
       const check = await this.runGdScriptCheck(args.projectPath, resolveProjectFile(args.projectPath, rel));
@@ -6688,24 +6906,12 @@ export class GodotServer {
         results.push({ scriptPath: rel, checked: false, error: check.error });
       } else {
         if (check.errors.length > 0) filesWithErrors++;
-        results.push({ scriptPath: rel, checked: true, valid: check.errors.length === 0, errorCount: check.errors.length, errors: check.errors, hint: check.hint });
+        const errors = diagnosticLimit === undefined ? check.errors : check.errors.slice(0, diagnosticLimit);
+        results.push({ scriptPath: rel, checked: true, valid: check.errors.length === 0, errorCount: check.errors.length, errors, hint: check.hint });
       }
     }
 
-    return {
-      content: [
-        {
-          type: 'text',
-          text: JSON.stringify({
-            scope,
-            fileCount: results.length,
-            filesWithErrors,
-            allValid: filesWithErrors === 0 && results.every(r => r.checked !== false),
-            results,
-          }),
-        },
-      ],
-    };
+    return { scope, fileCount: results.length, filesWithErrors, allValid: filesWithErrors === 0 && results.every(result => result.checked), results };
   }
 
   private async handleCreateScript(args: any) {

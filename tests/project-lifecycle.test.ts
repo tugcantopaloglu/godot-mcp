@@ -132,6 +132,37 @@ describe('project process lifecycle over MCP', () => {
     expect(readFileSync(script + '.uid', 'utf8')).toBe('uid://existing\n');
   });
 
+  it('reports when the bridge does not answer and leaves the game available to stop', async () => {
+    const child = nextChild();
+    const socket = Object.assign(new EventEmitter(), { destroy: vi.fn(), setEncoding: vi.fn(), write: vi.fn() });
+    createConnection.mockImplementationOnce((_options: unknown, onConnect: () => void) => {
+      queueMicrotask(onConnect);
+      return socket;
+    });
+    const result = await call('run_project', { projectPath: project, wait_for_bridge: true, bridge_timeout_ms: 1000 });
+    expect(result.error).toBe(true);
+    expect(JSON.parse(result.message)).toMatchObject({ running: true, interactionReady: false });
+    expect(socket.write).toHaveBeenCalledWith(expect.stringContaining('get_performance'));
+    expect(child.kill).not.toHaveBeenCalled();
+    await success('stop_project');
+  });
+
+  it('lets stop_project interrupt a pending readiness wait', async () => {
+    const child = nextChild();
+    const socket = Object.assign(new EventEmitter(), { destroy: vi.fn(), setEncoding: vi.fn(), write: vi.fn() });
+    createConnection.mockImplementationOnce((_options: unknown, onConnect: () => void) => {
+      queueMicrotask(onConnect);
+      return socket;
+    });
+    const opening = call('run_project', { projectPath: project, waitForBridge: true, bridgeTimeoutMs: 30000 });
+    await expect.poll(() => socket.write.mock.calls.length).toBe(1);
+    await success('stop_project');
+    const result = await opening;
+    expect(result.error).toBe(true);
+    expect(JSON.parse(result.message)).toMatchObject({ running: false, interactionReady: false });
+    expect(child.kill).toHaveBeenCalledOnce();
+  });
+
   it('reports an occupied user-managed bridge port before spawning a game', async () => {
     const config = 'config_version=5\n[autoload]\nMcpInteractionServer="*res://custom.gd"\n';
     writeFileSync(join(project, 'project.godot'), config);

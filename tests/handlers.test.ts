@@ -1921,8 +1921,7 @@ describe('Tool dispatch switch statement', () => {
   it('every case returns await this.handle*', () => {
     const caseRegex = /case '(\w+)':\s*\n\s*return await this\.handle/g;
     const matches = [...sourceCode.matchAll(caseRegex)];
-    // Should match all 159 tools
-    expect(matches.length).toBe(159);
+    expect(matches.length).toBe(162);
   });
 
   it('no case falls through without return', () => {
@@ -1932,7 +1931,7 @@ describe('Tool dispatch switch statement', () => {
     const switchBlock = sourceCode.substring(start, sourceCode.indexOf("default:", start));
     const caseStatements = switchBlock.match(/case '[^']+'/g) || [];
     const returnStatements = switchBlock.match(/return await/g) || [];
-    expect(caseStatements.length).toBe(159);
+    expect(caseStatements.length).toBe(162);
     expect(returnStatements.length).toBe(caseStatements.length);
   });
 });
