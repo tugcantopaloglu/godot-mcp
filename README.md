@@ -18,7 +18,7 @@ This project is built upon and extends [godot-mcp](https://github.com/Coding-Sol
 
 The original godot-mcp provided 20 tools for basic project management and scene creation. This fork extends it to **162 tools** with the following major additions:
 
-### Testing and verification
+### New in 3.4
 
 - `run_project_tests` runs an installed GUT or gdUnit4 suite headlessly and reports test counts, failed assertions, and bounded logs.
 - `lookup_godot_api` looks up classes, methods, properties, and signals from the installed engine's API data offline.
