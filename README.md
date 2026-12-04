@@ -18,6 +18,11 @@ This project is built upon and extends [godot-mcp](https://github.com/Coding-Sol
 
 The original godot-mcp provided 20 tools for basic project management and scene creation. This fork extends it to **159 tools** with the following major additions:
 
+### Compact tool mode
+Set `GODOT_MCP_TOOL_MODE=compact` to advertise two tools instead of 159. The full list puts about 80 KB of tool definitions (roughly 20,000 tokens) into a client's context before any work starts, and some clients refuse lists that long. Compact mode takes about 600 characters (roughly 150 tokens), and every operation stays available. It is opt-in: the default tool list is unchanged. See [Reducing Context Use](#reducing-context-use).
+
+JSON responses are now minified in both modes, since indentation only costs the client context.
+
 ### New in 3.2.2
 - **Paged `get_debug_output`** - Each call returns only the output and error lines it has not returned before, one bounded page per stream, instead of resending everything captured since the game started. `stop_project` returns its final output the same way. See [Running and diagnosing a game](#running-and-diagnosing-a-game).
 - **Warning-free runtime bridge** - `mcp_interaction_server.gd` no longer raises GDScript shadowing or integer-as-enum warnings in the projects it is injected into.
@@ -554,6 +559,68 @@ Create `.cursor/mcp.json` in your project:
 }
 ```
 
+## Reducing Context Use
+
+By default the server lists every operation as its own tool. That is the most direct
+setup, but the definitions alone take about 80 KB (roughly 20,000 tokens) of a client's
+context, and some clients refuse tool lists that long.
+
+### Compact tool mode
+
+Set `GODOT_MCP_TOOL_MODE` to `compact` to list two tools instead:
+
+| Tool | Purpose |
+|------|---------|
+| `godot_catalog` | Find operations. Without arguments it lists every operation name by domain. `ops` prints the parameters of the named operations. `query` searches names, descriptions and domains. |
+| `godot_call` | Run one operation, for example `{ "op": "create_scene", "params": { ... } }`. |
+
+```json
+{
+  "mcpServers": {
+    "godot": {
+      "command": "node",
+      "args": ["/absolute/path/to/godot-mcp/build/index.js"],
+      "env": {
+        "GODOT_MCP_TOOL_MODE": "compact"
+      }
+    }
+  }
+}
+```
+
+The two definitions take about 600 characters (roughly 150 tokens), under 1% of the
+full list. The model pays for detail only when it asks for it. Listing all operation
+names costs about 700 tokens, and parameters are printed as short signatures instead
+of JSON Schema:
+
+```text
+create_scene: Create a new Godot scene file
+ projectPath* string: Godot project path
+ scenePath* string: Path where the scene file will be saved (relative to project)
+ rootNodeType string: Type of the root node (e.g., Node2D, Node3D)
+```
+
+A `*` marks a required parameter. Operation names, parameters, results and path
+restrictions are the same in both modes. To keep round trips low:
+
+- When a `godot_call` fails with a required parameter missing, or passes a parameter
+  the operation does not declare, the result includes the operation's signature, so
+  the model can correct the call without another catalog request.
+- An unknown operation name returns the closest matching names.
+
+`godot_catalog` and `godot_call` also answer in full mode, and the operation names
+also answer in compact mode, so a prompt written for one mode keeps working in the other.
+
+### Smaller responses
+
+These apply in both modes:
+
+- JSON responses are minified.
+- `get_debug_output`, `game_get_logs` and `game_get_errors` return only unread lines,
+  in bounded pages. See [Running and diagnosing a game](#running-and-diagnosing-a-game).
+- `read_file` accepts `startLine` and `lineCount`, and `search_project_text` returns
+  matching lines only, so a model does not need to read whole files.
+
 ## Runtime Tools Setup
 
 `run_project` installs the runtime bridge temporarily, so a new project can use the `game_*` tools immediately after the bridge connects. To keep the bridge in the project permanently, register it in Godot:
@@ -570,6 +637,7 @@ When registered manually, the bridge accepts JSON commands over TCP on `127.0.0.
 |----------|-------------|
 | `GODOT_PATH` | Path to the Godot executable (overrides auto-detection) |
 | `DEBUG` | Set to `"true"` for detailed server-side logging |
+| `GODOT_MCP_TOOL_MODE` | Optional. `full` (default) lists every operation as its own tool. `compact` lists two tools, `godot_catalog` and `godot_call`, to save context. See [Reducing Context Use](#reducing-context-use). |
 | `GODOT_MCP_ALLOWED_DIRS` | Optional. Restrict all project tools, project discovery and export destinations to these roots. Use `;` or `,` on Windows, and `:` or `,` on other systems. Existing symbolic links are resolved before checking access. When unset, any project root is allowed. |
 
 File and scene paths must stay within their project directory, including paths
@@ -659,6 +727,7 @@ The server uses two communication channels:
 | Path | Description |
 |------|-------------|
 | `src/index.ts` | MCP server, tool definitions, and all handlers |
+| `src/tool-catalog.ts` | Compact tool mode: operation domains, catalog text and `godot_call` argument checks |
 | `src/utils.ts` | Pure utility functions (parameter mapping, validation, error helpers) |
 | `src/scripts/godot_operations.gd` | Headless GDScript operations runner |
 | `src/scripts/mcp_interaction_server.gd` | TCP interaction server autoload |
@@ -672,7 +741,7 @@ The project uses [Vitest](https://vitest.dev/). The suites in `tests/` cover:
 |-------|-----------------|
 | `utils`, `dotnet`, `project-config`, `project-search`, `file-io` | Parameter mapping, path validation, .NET scaffolding, `project.godot` and export preset parsing, text search, line-range file reads |
 | `tool-definitions`, `handlers`, `release-metadata` | Every tool is defined, routed and described; argument transforms; version and tool-count consistency across `package.json`, `package-lock.json`, `server.json` and this README |
-| `security`, `project-lifecycle`, `interaction-autoload` | Real MCP requests over the SDK's in-memory transport: filesystem boundaries, symbolic link escapes, process lifecycle, paged debug output, bridge install and cleanup |
+| `security`, `project-lifecycle`, `interaction-autoload`, `compact-mode` | Real MCP requests over the SDK's in-memory transport: filesystem boundaries, symbolic link escapes, process lifecycle, paged debug output, bridge install and cleanup, compact tool mode |
 | `cli-entry`, `cli-shutdown` | The built executable starts through its aliases and shuts down cleanly |
 | `validate-script`, `import-assets`, `uid-engine`, `engine-smoke`, `runtime-smoke` | GDScript diagnostics, asset import, UIDs, scene editing and a headless game against a real engine (the engine cases need `GODOT_SMOKE_PATH`) |
 

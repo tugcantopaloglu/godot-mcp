@@ -1927,12 +1927,12 @@ describe('Tool dispatch switch statement', () => {
 
   it('no case falls through without return', () => {
     // Each case should have "return await" — no break statements
-    const switchBlock = sourceCode.substring(
-      sourceCode.indexOf("switch (request.params.name)"),
-      sourceCode.indexOf("default:")
-    );
+    const start = sourceCode.indexOf("switch (name)");
+    expect(start).toBeGreaterThan(0);
+    const switchBlock = sourceCode.substring(start, sourceCode.indexOf("default:", start));
     const caseStatements = switchBlock.match(/case '[^']+'/g) || [];
     const returnStatements = switchBlock.match(/return await/g) || [];
+    expect(caseStatements.length).toBe(159);
     expect(returnStatements.length).toBe(caseStatements.length);
   });
 });
