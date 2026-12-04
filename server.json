@@ -7,13 +7,13 @@
     "url": "https://github.com/tugcantopaloglu/godot-mcp",
     "source": "github"
   },
-  "version": "3.2.1",
+  "version": "3.2.2",
   "websiteUrl": "https://github.com/tugcantopaloglu/godot-mcp",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@tugcantopaloglu/godot-mcp",
-      "version": "3.2.1",
+      "version": "3.2.2",
       "transport": {
         "type": "stdio"
       }

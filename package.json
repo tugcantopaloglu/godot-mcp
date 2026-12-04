@@ -1,6 +1,6 @@
 {
   "name": "@tugcantopaloglu/godot-mcp",
-  "version": "3.2.1",
+  "version": "3.2.2",
   "description": "MCP server for full Godot 4.x engine control with 159 tools for AI-driven game development",
   "keywords": [
     "godot",
@@ -38,6 +38,7 @@
     "build": "tsc && node scripts/build.js",
     "inspector": "npx @modelcontextprotocol/inspector build/index.js",
     "prepare": "npm run build",
+    "version": "node scripts/sync-version.js && git add server.json",
     "watch": "tsc --watch",
     "pretest": "npm run build",
     "test": "vitest run",

@@ -18,6 +18,10 @@ This project is built upon and extends [godot-mcp](https://github.com/Coding-Sol
 
 The original godot-mcp provided 20 tools for basic project management and scene creation. This fork extends it to **159 tools** with the following major additions:
 
+### New in 3.2.2
+- **Paged `get_debug_output`** - Each call returns only the output and error lines it has not returned before, one bounded page per stream, instead of resending everything captured since the game started. `stop_project` returns its final output the same way. See [Running and diagnosing a game](#running-and-diagnosing-a-game).
+- **Warning-free runtime bridge** - `mcp_interaction_server.gd` no longer raises GDScript shadowing or integer-as-enum warnings in the projects it is injected into.
+
 ### Godot 4.7.2
 
 Generated export workflows and Dockerfiles target Godot 4.7.2 stable by default.
@@ -230,7 +234,7 @@ For local exports, install the export templates matching your engine in Godot's
 | `launch_editor` | Launch Godot editor for a project |
 | `run_project` | Run a Godot project and capture output, optionally with `headless: true` |
 | `stop_project` | Stop the running project |
-| `get_debug_output` | Get console output and errors |
+| `get_debug_output` | Get new console output and errors since the last call |
 | `get_godot_version` | Get installed Godot version |
 | `import_project_assets` | Run a headless Godot editor import and refresh the project cache |
 | `list_projects` | Find Godot projects in a directory |
@@ -609,11 +613,19 @@ arguments. The default page size is 200 lines, with a maximum of 500. Responses
 include `nextCursor`, `hasMore` and `dropped`. Pass `nextCursor` back to continue
 from the same position. Calls without a cursor continue from the previous call.
 Each stream retains the newest 2,000 lines, with at most 4,096 characters per line.
-If a cursor predates retained output, `dropped` is true. `get_debug_output` returns
-the retained streams and their starting offsets. After `run_project`, poll
-`get_debug_output` until `interactionConnected` is true before sending game
-commands. If the game exits, `running` becomes false and `exitCode` and
-`signal` record how it stopped. Logs remain available until the next run.
+If a cursor predates retained output, `dropped` is true. A page also ends once it
+holds 32,000 characters, so a burst of output never arrives as one oversized response.
+
+`get_debug_output` returns only the output and error lines it has not returned
+before, one page per stream, and keeps its own read position apart from
+`game_get_logs` and `game_get_errors`. The response includes `outputCursor`,
+`errorCursor`, `hasMore` and `dropped`. Call it again while `hasMore` is true, or
+pass `outputCursor: 0` or `errorCursor: 0` to reread the retained lines. `limit`
+sets the page size per stream. `stop_project` returns the unread lines the same way.
+
+After `run_project`, poll `get_debug_output` until `interactionConnected` is true
+before sending game commands. If the game exits, `running` becomes false and
+`exitCode` and `signal` record how it stopped. Logs remain available until the next run.
 
 ### Contributor validation
 
@@ -626,7 +638,7 @@ npm test
 npm audit --audit-level=moderate
 ```
 
-CI runs on Node.js 22 and 24. The Node.js 22 job runs the integration tests against Godot 4.7.2 on Linux.
+CI runs on Node.js 22 and 24 on Linux, and on Node.js 24 on Windows. The Linux Node.js 22 job runs the integration tests against Godot 4.7.2.
 `npm test` builds the server first so executable-entry tests use current code.
 Tests include real MCP requests over the SDK's in-memory transport, filesystem
 boundary checks, symbolic link escapes, project scaffolding, schema validation
@@ -654,15 +666,19 @@ The server uses two communication channels:
 
 ## Testing
 
-The project uses [Vitest](https://vitest.dev/) with 446 tests across 5 files:
+The project uses [Vitest](https://vitest.dev/). The suites in `tests/` cover:
 
-| File | Tests | What it covers |
-|------|-------|----------------|
-| `tests/utils.test.ts` | 31 | Parameter mappings, normalization, path validation, error responses, version detection |
-| `tests/tool-definitions.test.ts` | 163 | All 155 tools defined, schemas valid, names unique, descriptions < 80 chars |
-| `tests/handlers.test.ts` | 225 | Game command arg transforms, required-param validation, headless op path checks, source structure |
-| `tests/dotnet.test.ts` | 20 | .NET feature flag, .csproj generation, C# script template generation, identifier validation |
-| `tests/validate-script.test.ts` | 12 | GDScript diagnostic parsing + git-changed file collection |
+| Files | What they cover |
+|-------|-----------------|
+| `utils`, `dotnet`, `project-config`, `project-search`, `file-io` | Parameter mapping, path validation, .NET scaffolding, `project.godot` and export preset parsing, text search, line-range file reads |
+| `tool-definitions`, `handlers`, `release-metadata` | Every tool is defined, routed and described; argument transforms; version and tool-count consistency across `package.json`, `package-lock.json`, `server.json` and this README |
+| `security`, `project-lifecycle`, `interaction-autoload` | Real MCP requests over the SDK's in-memory transport: filesystem boundaries, symbolic link escapes, process lifecycle, paged debug output, bridge install and cleanup |
+| `cli-entry`, `cli-shutdown` | The built executable starts through its aliases and shuts down cleanly |
+| `validate-script`, `import-assets`, `uid-engine`, `engine-smoke`, `runtime-smoke` | GDScript diagnostics, asset import, UIDs, scene editing and a headless game against a real engine (the engine cases need `GODOT_SMOKE_PATH`) |
+
+Release versions come from `package.json`. Run `npm version <patch|minor|major>` to
+bump it: the `version` script copies the new number into `server.json` before npm
+creates the release commit and tag.
 
 ```bash
 npm test          # run once
