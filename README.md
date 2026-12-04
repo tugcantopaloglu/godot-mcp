@@ -509,6 +509,23 @@ For local exports, install the export templates matching your engine in Godot's
 
 ## Installation
 
+### From npm
+
+Install the [Godot MCP npm package](https://www.npmjs.com/package/@tugcantopaloglu/godot-mcp) globally.
+
+```sh
+npm install -g @tugcantopaloglu/godot-mcp
+```
+
+Set your MCP client's command to `godot-mcp` with an empty `args` array, and make
+sure the npm global bin directory is on the client's `PATH`. To install a specific
+release, use `npm install -g @tugcantopaloglu/godot-mcp@3.4.0`.
+
+The [configuration examples](#configuration) use `npx` to fetch and run the npm
+package when the client starts. You can use them directly without a global install.
+
+### From source
+
 ```bash
 git clone https://github.com/tugcantopaloglu/godot-mcp.git
 cd godot-mcp
@@ -516,7 +533,15 @@ npm install
 npm run build
 ```
 
+For a source build, set the MCP command to `node` and pass the absolute path to
+the repository's `build/index.js` as the only argument.
+
 ## Configuration
+
+Set `GODOT_PATH` in the `env` object if the server cannot find your Godot executable.
+If your client cannot start `npx` on Windows, use `cmd.exe` as the command with
+`["/d", "/c", "npx", "--yes", "@tugcantopaloglu/godot-mcp@latest"]` as the arguments.
+Replace `@latest` with a version such as `@3.4.0` to pin an `npx` configuration.
 
 ### Claude Code
 
@@ -526,11 +551,10 @@ Add to your Claude Code MCP settings:
 {
   "mcpServers": {
     "godot": {
-      "command": "node",
-      "args": ["/absolute/path/to/godot-mcp/build/index.js"],
+      "command": "npx",
+      "args": ["--yes", "@tugcantopaloglu/godot-mcp@latest"],
       "env": {
-        "GODOT_PATH": "/path/to/godot",
-        "DEBUG": "true"
+        "GODOT_PATH": "/path/to/godot"
       }
     }
   }
@@ -545,8 +569,8 @@ Add to your Cline MCP settings (`cline_mcp_settings.json`):
 {
   "mcpServers": {
     "godot": {
-      "command": "node",
-      "args": ["/absolute/path/to/godot-mcp/build/index.js"],
+      "command": "npx",
+      "args": ["--yes", "@tugcantopaloglu/godot-mcp@latest"],
       "disabled": false
     }
   }
@@ -561,8 +585,8 @@ Create `.cursor/mcp.json` in your project:
 {
   "mcpServers": {
     "godot": {
-      "command": "node",
-      "args": ["/absolute/path/to/godot-mcp/build/index.js"]
+      "command": "npx",
+      "args": ["--yes", "@tugcantopaloglu/godot-mcp@latest"]
     }
   }
 }
@@ -587,8 +611,8 @@ Set `GODOT_MCP_TOOL_MODE` to `compact` to list two tools instead:
 {
   "mcpServers": {
     "godot": {
-      "command": "node",
-      "args": ["/absolute/path/to/godot-mcp/build/index.js"],
+      "command": "npx",
+      "args": ["--yes", "@tugcantopaloglu/godot-mcp@latest"],
       "env": {
         "GODOT_MCP_TOOL_MODE": "compact"
       }
