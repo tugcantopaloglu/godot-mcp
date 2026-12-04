@@ -74,6 +74,9 @@ it.skipIf(!process.env.GODOT_SMOKE_PATH)('controls independent headless games th
     expect(pid).toBeGreaterThan(0);
     expect(otherPid).toBeGreaterThan(0);
     expect(otherPid).not.toBe(pid);
+    // The injected bridge must compile without GDScript warnings in the user's project.
+    const engineErrors: string[] = (await read('get_debug_output', { limit: 500 })).errors;
+    expect(engineErrors.filter(line => line.includes('mcp_interaction_server'))).toEqual([]);
     expect(await read('game_pause', { paused: true })).toMatchObject({ paused: true });
     const position = { x: 8, y: 3 };
     expect(await read('game_set_property', { nodePath, property: 'position', value: position })).toMatchObject({ value: position });
