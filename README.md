@@ -18,10 +18,9 @@ This project is built upon and extends [godot-mcp](https://github.com/Coding-Sol
 
 The original godot-mcp provided 20 tools for basic project management and scene creation. This fork extends it to **159 tools** with the following major additions:
 
-### Compact tool mode
-Set `GODOT_MCP_TOOL_MODE=compact` to advertise two tools instead of 159. The full list puts about 80 KB of tool definitions (roughly 20,000 tokens) into a client's context before any work starts, and some clients refuse lists that long. Compact mode takes about 600 characters (roughly 150 tokens), and every operation stays available. It is opt-in: the default tool list is unchanged. See [Reducing Context Use](#reducing-context-use).
-
-JSON responses are now minified in both modes, since indentation only costs the client context.
+### New in 3.3
+- **Compact tool mode** - Set `GODOT_MCP_TOOL_MODE=compact` to advertise two tools instead of 159. The full list puts about 80 KB of tool definitions (roughly 20,000 tokens) into a client's context before any work starts, and some clients refuse lists that long. Compact mode takes about 600 characters (roughly 150 tokens), and every operation stays available. It is opt-in: the default tool list is unchanged. See [Reducing Context Use](#reducing-context-use).
+- **Minified JSON responses** - Responses are no longer indented in either mode, since indentation only costs the client context.
 
 ### New in 3.2.2
 - **Paged `get_debug_output`** - Each call returns only the output and error lines it has not returned before, one bounded page per stream, instead of resending everything captured since the game started. `stop_project` returns its final output the same way. See [Running and diagnosing a game](#running-and-diagnosing-a-game).

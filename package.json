@@ -1,6 +1,6 @@
 {
   "name": "@tugcantopaloglu/godot-mcp",
-  "version": "3.2.2",
+  "version": "3.3.0",
   "description": "MCP server for full Godot 4.x engine control with 159 tools for AI-driven game development",
   "keywords": [
     "godot",
