@@ -739,6 +739,12 @@ projects can run under separate MCP servers on the same machine. Projects
 with a manually registered bridge use port 9090. On stop or exit the server
 cleans up the autoload it installed and preserves pre-existing project files.
 
+To keep your editor open while testing, tell your agent to use
+`run_project` with `headless: true` and `stop_project` to end the game.
+`launch_editor` starts the editor separately; `stop_project` stops only the
+game started through `run_project`. If the editor still closes, check the
+preceding tool call or shell command in your agent's transcript.
+
 `game_get_logs` and `game_get_errors` accept optional `cursor` and `limit`
 arguments. The default page size is 200 lines, with a maximum of 500. Responses
 include `nextCursor`, `hasMore` and `dropped`. Pass `nextCursor` back to continue
