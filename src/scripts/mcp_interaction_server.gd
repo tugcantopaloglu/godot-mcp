@@ -483,7 +483,7 @@ func _cmd_get_ui_elements() -> void:
 func _collect_ui_elements(node: Node, elements: Array) -> void:
 	if node is Control:
 		var ctrl: Control = node as Control
-		if ctrl.visible and ctrl.get_global_rect().size.x > 0:
+		if ctrl.is_visible_in_tree() and ctrl.get_global_rect().has_area():
 			var info: Dictionary = {
 				"name": ctrl.name,
 				"type": ctrl.get_class(),
@@ -3027,19 +3027,32 @@ func _cmd_await_signal(params: Dictionary) -> void:
 	if not node.has_signal(signal_name):
 		_send_response({"error": "Signal not found: %s on %s" % [signal_name, node_path]})
 		return
-	var timer: SceneTreeTimer = get_tree().create_timer(timeout)
-	var result: Array = [false, []]
-	var cb: Callable = func():
-		result[0] = true
-	node.connect(signal_name, cb, CONNECT_ONE_SHOT)
-	while not result[0] and timer.time_left > 0:
-		await get_tree().process_frame
-	if node.is_connected(signal_name, cb):
-		node.disconnect(signal_name, cb)
-	if result[0]:
-		_send_response({"success": true, "signal_name": signal_name, "received": true})
-	else:
+	var completion := RefCounted.new()
+	completion.add_user_signal("finished")
+	var finished := Signal(completion, "finished")
+	var on_signal: Callable = finished.emit.bind(true)
+	var on_timeout: Callable = finished.emit.bind(false)
+	if node.connect(signal_name, on_signal, CONNECT_ONE_SHOT) != OK:
+		_send_response({"error": "Could not connect to signal: %s" % signal_name})
+		return
+	var timer := get_tree().create_timer(timeout, true, false, true)
+	timer.timeout.connect(on_timeout, CONNECT_ONE_SHOT)
+	var request_client := _client
+	var request_id: Variant = _current_id
+	var result: Variant = await finished
+	if is_instance_valid(node) and node.is_connected(signal_name, on_signal):
+		node.disconnect(signal_name, on_signal)
+	if timer.timeout.is_connected(on_timeout):
+		timer.timeout.disconnect(on_timeout)
+	if request_client != _client or request_id != _current_id:
+		return
+	if result is bool and not result:
 		_send_response({"success": true, "signal_name": signal_name, "received": false, "timeout": true})
+		return
+	var arguments: Array = []
+	if result is Array:
+		arguments = result.slice(0, result.size() - 1)
+	_send_response({"success": true, "signal_name": signal_name, "received": true, "args": _variant_to_json(arguments)})
 
 
 func _cmd_script(params: Dictionary) -> void:

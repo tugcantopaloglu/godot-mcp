@@ -18,6 +18,11 @@ This project is built upon and extends [godot-mcp](https://github.com/Coding-Sol
 
 The original godot-mcp provided 20 tools for basic project management and scene creation. This fork extends it to **162 tools** with the following major additions:
 
+### Unreleased
+
+- `add_node` can place a linked scene instance with per-instance property overrides. `rename_file` can preview a move, carry its UID and update static references.
+- `get_project_diagnostics` accepts targeted scene paths. Script validation processes large projects in batches. Runtime signal waits return their arguments, and UI inspection respects parent visibility.
+
 ### New in 3.4
 
 - `run_project_tests` runs an installed GUT or gdUnit4 suite headlessly and reports test counts, failed assertions, and bounded logs.
@@ -256,7 +261,7 @@ For local exports, install the export templates matching your engine in Godot's
 | Tool | Description |
 |------|-------------|
 | `create_scene` | Create a new scene with a root node type |
-| `add_node` | Add a node to an existing scene |
+| `add_node` | Add a node or a linked PackedScene instance to a saved scene |
 | `load_sprite` | Load a texture into a Sprite2D node |
 | `export_mesh_library` | Export a scene as MeshLibrary |
 | `save_scene` | Save a scene (with optional variant path) |
@@ -465,12 +470,12 @@ For local exports, install the export templates matching your engine in Godot's
 ### Editor & Project Tools (16 tools)
 | Tool | Description |
 |------|-------------|
-| `rename_file` | Rename or move a file within the project |
+| `rename_file` | Preview or apply a resource move with its metadata and supported references |
 | `manage_resource` | Read or modify .tres/.res resource files |
 | `create_script` | Create a GDScript file from a template |
 | `validate_script` | Check a GDScript file for syntax/type errors (headless) |
 | `validate_scripts` | Batch-check GDScript files (git-changed by default, or all) |
-| `get_project_diagnostics` | Collect import, GDScript, and retained runtime errors |
+| `get_project_diagnostics` | Collect import, GDScript, targeted scene and retained runtime diagnostics |
 | `run_project_tests` | Run a headless GUT or gdUnit4 suite and report results |
 | `manage_scene_signals` | List/add/remove signal connections in .tscn files |
 | `manage_layers` | List/set named layer definitions in project |
@@ -701,6 +706,31 @@ match at line 43, call `read_file` with the returned path, `startLine: 40` and
 `lineCount: 8`. Omitting both line arguments returns the whole file. File tools
 accept project-relative paths and Godot paths such as `res://scripts/player.gd`.
 
+### Placing a reusable scene and moving a resource
+
+To place an enemy in a level, call `add_node` with arguments like these.
+
+```json
+{
+  "projectPath": "/projects/game",
+  "scenePath": "res://levels/Level.tscn",
+  "parentNodePath": "Enemies",
+  "nodeName": "Guard",
+  "instanceScenePath": "res://enemies/Enemy.tscn",
+  "properties": { "position": { "x": 160, "y": 80 } }
+}
+```
+
+The parent must already exist. Omit `parentNodePath` to place the instance under the scene root.
+Repeat the call with a different name and position to place another enemy. Each instance
+keeps its link to `Enemy.tscn`. For a native or scripted node, supply `nodeType` in place of `instanceScenePath`.
+
+To move a script, call `rename_file` with `projectPath`, `filePath`, `newPath` and
+`preview: true`. The preview lists affected resources, reference edits and metadata files.
+Omit `preview` or set it to `false` to apply the move. The tool preserves existing UIDs and
+checks affected text scenes in a staged copy before updating the project. Review paths built
+dynamically at runtime and files listed in `unscannedResources` separately.
+
 ### Running and diagnosing a game
 
 Use `run_project` with `headless: true` to run a game without a window.
@@ -733,13 +763,30 @@ or stop. With the default launch behavior, poll `get_debug_output` until
 `running` becomes false and `exitCode` and `signal` record how it stopped.
 Logs remain available until the next run.
 
+`game_await_signal` returns the emitted values in order in `args`. For example,
+`scored.emit(7)` returns `received: true` and `args: [7]`. The timeout uses real
+seconds even when the game is paused or slowed. `game_get_ui` lists controls
+visible through their parent hierarchy with positive width and height.
+
 Use `get_project_diagnostics` with `projectPath` to run an import, check changed
 GDScript files in a Git checkout, and read retained errors from the latest run of
 that project. Outside Git it checks all scripts by default. Pass `scriptPaths` for
-up to 60 specific files, `scope: "all"` for a project-wide check, or
+specific files, `scope: "all"` for a project-wide check, or
 `importProject: false` to use the existing import cache. Each source reports its
 status and up to `limit` diagnostic entries, with a default of 10. The call uses
 its own view of the runtime logs and leaves the regular log cursors available.
+
+`validate_scripts` and the `scripts` section of diagnostics report `checkedCount`,
+`filesWithErrors` and `uncheckedCount`. A project-wide check processes all selected
+scripts in bounded engine batches.
+
+Pass `scenePaths: ["res://levels/Level.tscn", "res://enemies/Enemy.tscn"]` to add
+a `scenes` section. It accepts up to 12 project-relative `.tscn` or `.scn` paths.
+Each result reports whether Godot loaded the scene, problems in its saved structure
+and how dependencies resolved by path, UID or fallback path. Use `failedCount`,
+`skippedCount` and each result's `truncated` flag to interpret coverage. The scene
+check reads packed scenes without starting gameplay. Godot can execute script
+static initializers while loading resources.
 
 ### Testing and API lookup
 

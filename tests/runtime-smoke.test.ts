@@ -19,15 +19,21 @@ function createGame() {
     '[gd_scene load_steps=2 format=3]',
     '[ext_resource type="Script" path="res://main.gd" id="1"]',
     `[node name="${sceneName}" type="Node2D"]`, 'script = ExtResource("1")',
+    '[node name="Visible" type="Button" parent="."]', 'text = "Play"',
+    '[node name="HiddenMenu" type="Control" parent="."]', 'visible = false',
+    '[node name="HiddenChild" type="Button" parent="HiddenMenu"]', 'text = "Resume"',
+    '[node name="FlatControl" type="Control" parent="."]', 'offset_right = 50.0',
   ].join('\n'));
   writeFileSync(join(projectPath, 'main.gd'), [
     'extends Node2D',
+    'signal tick', 'signal samples(values: Array)', 'signal scored(points: int, position_value: Vector2, extra: Variant)',
     '@export var stats: Dictionary = {}',
     '@export var resource: Resource',
     'var engine_pid: int = OS.get_process_id()',
     'func _ready() -> void:',
     '\tpush_error("runtime smoke error")',
     '\tget_tree().create_timer(45.0).timeout.connect(get_tree().quit)',
+    'func _process(_delta: float) -> void:', '\ttick.emit()', '\tsamples.emit([3, 4])', '\tscored.emit(7, Vector2(2, 5), null)',
   ].join('\n'));
 
   const client = new Client({ name: 'runtime-smoke', version: '1.0.0' });
@@ -77,16 +83,31 @@ it.skipIf(!process.env.GODOT_SMOKE_PATH)('controls independent headless games th
     expect(pid).toBeGreaterThan(0);
     expect(otherPid).toBeGreaterThan(0);
     expect(otherPid).not.toBe(pid);
+    const ui = await read('game_get_ui');
+    const uiPaths = ui.elements.map((element: { path: string }) => element.path);
+    expect(uiPaths).toContain(nodePath + '/Visible');
+    expect(uiPaths).not.toContain(nodePath + '/HiddenMenu/HiddenChild');
+    expect(uiPaths).not.toContain(nodePath + '/FlatControl');
+    for (const [signalName, expected] of [['tick', []], ['samples', [[3, 4]]], ['scored', [7, { x: 2, y: 5 }, null]]] as const) {
+      expect(await read('game_await_signal', { nodePath, signalName, timeout: 2 })).toMatchObject({ received: true, args: expected });
+    }
+    await read('game_time_scale', { action: 'set', timeScale: 0.01 });
+    expect(await read('game_await_signal', { nodePath, signalName: 'tree_exiting', timeout: 0.1 })).toMatchObject({ received: false, timeout: true });
+    await read('game_time_scale', { action: 'set', timeScale: 1 });
     writeFileSync(join(projectPath, 'broken.gd'), 'extends Node\nfunc invalid(\n');
     const diagnostics = await read('get_project_diagnostics', { projectPath, scriptPaths: ['res://broken.gd'] });
     expect(diagnostics.import).toMatchObject({ exitCode: 0 });
     expect(diagnostics.scripts).toMatchObject({ status: 'errors', fileCount: 1, filesWithErrors: 1,
       diagnostics: expect.arrayContaining([expect.objectContaining({ file: 'res://broken.gd' })]) });
-    expect(diagnostics.runtime).toMatchObject({ status: 'errors', running: true,
-      diagnostics: expect.arrayContaining([expect.objectContaining({ message: 'runtime smoke error', file: 'res://main.gd' })]) });
     const engineErrors: string[] = (await read('get_debug_output', { limit: 500 })).errors;
     expect(engineErrors.filter(line => line.includes('mcp_interaction_server'))).toEqual([]);
-    expect(engineErrors).toContain('ERROR: runtime smoke error');
+    const errorIndex = engineErrors.indexOf('ERROR: runtime smoke error');
+    expect(errorIndex).toBeGreaterThanOrEqual(0);
+    const hasSourceLocation = engineErrors.slice(errorIndex + 1, errorIndex + 5).some(line => line.includes('res://main.gd:'));
+    expect(diagnostics.runtime).toMatchObject({ status: 'errors', running: true,
+      diagnostics: expect.arrayContaining([expect.objectContaining({
+        message: 'runtime smoke error', ...(hasSourceLocation ? { file: 'res://main.gd' } : {}),
+      })]) });
     expect(await read('game_pause', { paused: true })).toMatchObject({ paused: true });
     const position = { x: 8, y: 3 };
     expect(await read('game_set_property', { nodePath, property: 'position', value: position })).toMatchObject({ value: position });

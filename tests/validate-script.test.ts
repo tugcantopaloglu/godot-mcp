@@ -51,6 +51,15 @@ it.skipIf(!process.env.GODOT_SMOKE_PATH)('checks autoload types without starting
     for (const item of batch.results) {
       expect(item.errors).toContainEqual(expect.objectContaining({ file: 'res://wrong.gd', line: 3 }));
     }
+    const paths = Array.from({ length: 65 }, (_, index) => 'sample-' + index + '.gd');
+    for (const path of paths) writeFileSync(join(projectPath, path), 'extends Node\n');
+    writeFileSync(join(projectPath, paths[64]), 'extends Node\nfunc broken(\n');
+    const all = await call('get_project_diagnostics', { scope: 'all', importProject: false, limit: 50 });
+    expect(all.scripts.fileCount).toBeGreaterThan(65);
+    expect(all.scripts).toMatchObject({ status: 'errors', checkedCount: all.scripts.fileCount, uncheckedCount: 0 });
+    expect(all.scripts.diagnostics).toContainEqual(expect.objectContaining({ file: 'res://' + paths[64] }));
+    const explicit = await call('validate_scripts', { scriptPaths: [...paths, 'missing.gd'] });
+    expect(explicit).toMatchObject({ checkedCount: 65, uncheckedCount: 1, fileCount: 66, filesWithErrors: 1, allValid: false });
     const uncached = await call('validate_script', { scriptPath: 'uses_model.gd' });
     expect(uncached.hint).toContain('import_project_assets');
     expect(existsSync(join(projectPath, 'autoload-ran'))).toBe(false);

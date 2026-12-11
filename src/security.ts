@@ -35,7 +35,7 @@ export function validateToolPaths(args: Record<string, unknown>, roots: string[]
   if (typeof args.projectPath !== 'string') return null;
   const projectPath = args.projectPath;
   if (!isPathWithinRoot(join(projectPath, 'project.godot'), projectPath)) return 'project.godot is outside the project directory.';
-  const keys = ['filePath', 'newPath', 'directoryPath', 'scriptPath', 'resourcePath', 'texturePath', 'scenePath', 'shaderPath', 'translationPath', 'scene', 'subdirectory'];
+  const keys = ['filePath', 'newPath', 'directoryPath', 'scriptPath', 'resourcePath', 'texturePath', 'scenePath', 'instanceScenePath', 'shaderPath', 'translationPath', 'scene', 'subdirectory'];
   for (const key of keys) {
     if (args[key] === undefined || args[key] === '') continue;
     if (typeof args[key] !== 'string') return `Invalid ${key}.`;
@@ -49,6 +49,12 @@ export function validateToolPaths(args: Record<string, unknown>, roots: string[]
   if (Array.isArray(args.scriptPaths)) {
     for (const scriptPath of args.scriptPaths) {
       if (typeof scriptPath !== 'string' || !isPathWithinRoot(resolve(projectPath, scriptPath.replace(/^res:\/\//, '')), projectPath)) return 'scriptPaths contains a path outside the project directory.';
+    }
+  }
+  if (Array.isArray(args.scenePaths)) {
+    for (const scenePath of args.scenePaths) {
+      if (typeof scenePath !== 'string') return 'Invalid scenePaths entry.';
+      if (!isPathWithinRoot(resolveProjectFile(projectPath, scenePath), projectPath)) return 'scenePaths contains a path outside the project directory.';
     }
   }
   return null;

@@ -31,8 +31,11 @@ import { appendBoundedLines, readLogPage } from './logs.js';
 import { addInputEvent, configSections, exportPresets, reindexPresets, writeConfigFile } from './project-config.js';
 import { readFileText } from './file-lines.js';
 import { searchProjectText, SOURCE_EXTENSIONS } from './project-search.js';
+import { checkGdScripts, type ProjectScriptCheck } from './script-checks.js';
 import { lookupGodotApi } from './godot-api.js';
 import { runProjectTests } from './project-tests.js';
+import { diagnoseProjectScenes, MAX_SCENE_DIAGNOSTIC_PATHS, MAX_SCENE_DIAGNOSTIC_PATH_LENGTH } from './project-scene-diagnostics.js';
+import { moveProjectResource } from './resource-move.js';
 import { CALL_TOOL, CATALOG_TOOL, COMPACT_TOOLS, ToolCatalog, parseToolMode, type ToolMode } from './tool-catalog.js';
 
 import {
@@ -101,16 +104,6 @@ interface GodotProcess extends GodotOutput {
   connectionAbort: AbortController;
   port: number;
   cleanupError?: Error;
-}
-
-interface ProjectScriptCheck {
-  scriptPath: string;
-  checked: boolean;
-  valid?: boolean;
-  errorCount?: number;
-  errors?: ScriptDiagnostic[];
-  error?: string;
-  hint?: string;
 }
 
 async function availableInteractionPort(preferred: number): Promise<number> {
@@ -1063,14 +1056,15 @@ export class GodotServer {
         },
         {
           name: 'get_project_diagnostics',
-          description: 'Check Godot import and scripts and summarize matching runtime errors',
+          description: 'Check imports, scripts and selected scenes, and summarize runtime errors',
           inputSchema: {
             type: 'object',
             properties: {
               projectPath: { type: 'string', description: 'Godot project path' },
               importProject: { type: 'boolean', description: 'Run a headless import before checking scripts, default true' },
               scope: { type: 'string', enum: ['changed', 'all'], description: 'GDScript scope, default changed in Git and all outside Git' },
-              scriptPaths: { type: 'array', minItems: 1, maxItems: 60, items: { type: 'string' }, description: 'Project-relative GDScript files to check instead of scope' },
+              scenePaths: { type: 'array', minItems: 1, maxItems: MAX_SCENE_DIAGNOSTIC_PATHS, items: { type: 'string', maxLength: MAX_SCENE_DIAGNOSTIC_PATH_LENGTH }, description: 'Up to 12 project-relative or res:// scene paths (.tscn or .scn)' },
+              scriptPaths: { type: 'array', minItems: 1, items: { type: 'string' }, description: 'Project-relative GDScript files to check instead of scope' },
               limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum diagnostics per source, default 10' },
             },
             required: ['projectPath'],
@@ -1132,7 +1126,7 @@ export class GodotServer {
         },
         {
           name: 'add_node',
-          description: 'Add a node to an existing scene',
+          description: 'Add a node or linked scene instance to a saved scene',
           inputSchema: {
             type: 'object',
             properties: {
@@ -1150,7 +1144,11 @@ export class GodotServer {
               },
               nodeType: {
                 type: 'string',
-                description: 'Type of node to add (e.g., Sprite2D, CollisionShape2D)',
+                description: 'Node class, e.g. Sprite2D. Supply either nodeType or instanceScenePath.',
+              },
+              instanceScenePath: {
+                type: 'string',
+                description: 'Source .tscn or .scn path. Supply either instanceScenePath or nodeType.',
               },
               nodeName: {
                 type: 'string',
@@ -1158,10 +1156,10 @@ export class GodotServer {
               },
               properties: {
                 type: 'object',
-                description: 'Optional properties to set on the node',
+                description: 'Properties to set on the new node or override on the instance root',
               },
             },
-            required: ['projectPath', 'scenePath', 'nodeType', 'nodeName'],
+            required: ['projectPath', 'scenePath', 'nodeName'],
           },
         },
         {
@@ -2563,7 +2561,7 @@ export class GodotServer {
             properties: {
               nodePath: { type: 'string', description: 'Path to the node' },
               signalName: { type: 'string', description: 'Signal name to await' },
-              timeout: { type: 'number', description: 'Timeout in seconds. Default: 10' },
+              timeout: { type: 'number', exclusiveMinimum: 0, maximum: 120, description: 'Real-time timeout in seconds. Default: 10' },
             },
             required: ['nodePath', 'signalName'],
           },
@@ -3089,13 +3087,14 @@ export class GodotServer {
         // Batch 4: Editor/Headless + Localization + Resource
         {
           name: 'rename_file',
-          description: 'Rename or move a file within the project',
+          description: 'Preview or apply a resource move with its metadata and static references',
           inputSchema: {
             type: 'object',
             properties: {
               projectPath: { type: 'string', description: 'Godot project path' },
               filePath: { type: 'string', description: 'Current project-relative file path or res:// path' },
               newPath: { type: 'string', description: 'Destination project-relative file path or res:// path' },
+              preview: { type: 'boolean', description: 'List affected resources without changing any files (default false)' },
             },
             required: ['projectPath', 'filePath', 'newPath'],
           },
@@ -4502,63 +4501,53 @@ export class GodotServer {
    * Handle the add_node tool
    */
   private async handleAddNode(args: any) {
-    // Normalize parameters to camelCase
-    args = normalizeParameters(args);
-    
-    if (!args.projectPath || !args.scenePath || !args.nodeType || !args.nodeName) {
-      return createErrorResponse(
-        'Missing required parameters'
-      );
+    const { projectPath, scenePath, nodeType, instanceScenePath, nodeName, parentNodePath, properties } = normalizeParameters(args || {});
+    if ([projectPath, scenePath, nodeName].some(value => typeof value !== 'string' || !value.trim())) {
+      return createErrorResponse('projectPath, scenePath, and nodeName are required.');
     }
-
-    if (!validatePath(args.projectPath) || !validatePath(args.scenePath)) {
-      return createErrorResponse(
-        'Invalid path'
-      );
+    if ((nodeType === undefined) === (instanceScenePath === undefined)
+      || (nodeType !== undefined && (typeof nodeType !== 'string' || !nodeType.trim()))
+      || (instanceScenePath !== undefined && (typeof instanceScenePath !== 'string' || !/\.(?:tscn|scn)$/i.test(instanceScenePath)))) {
+      return createErrorResponse('Supply either a nodeType or a source .tscn or .scn file in instanceScenePath.');
     }
+    if (!validatePath(projectPath) || !validatePath(scenePath)) return createErrorResponse('Invalid path.');
+    if (parentNodePath !== undefined && typeof parentNodePath !== 'string') return createErrorResponse('parentNodePath must be a string.');
 
     try {
-      // Check if the project directory exists and contains a project.godot file
-      const projectFile = join(args.projectPath, 'project.godot');
-      if (!existsSync(projectFile)) {
-        return createErrorResponse(
-          `Not a valid Godot project: ${args.projectPath}`
-        );
+      if (!statSync(join(projectPath, 'project.godot'), { throwIfNoEntry: false })?.isFile()) {
+        return createErrorResponse(`Not a valid Godot project: ${projectPath}`);
       }
-
-      // Check if the scene file exists
-      const scenePath = resolveProjectFile(args.projectPath, args.scenePath);
-      if (!existsSync(scenePath)) {
-        return createErrorResponse(
-          `Scene file does not exist: ${args.scenePath}`
-        );
+      const destination = resolveProjectFile(projectPath, scenePath);
+      if (!statSync(destination, { throwIfNoEntry: false })?.isFile()) {
+        return createErrorResponse(`Scene file does not exist: ${scenePath}`);
       }
-
-      // Prepare parameters for the operation (already in camelCase)
-      const params: any = {
-        scenePath: args.scenePath,
-        nodeType: args.nodeType,
-        nodeName: args.nodeName,
-      };
-
-      // Add optional parameters
-      if (args.parentNodePath) {
-        params.parentNodePath = args.parentNodePath;
+      let sourcePath: string | undefined;
+      if (instanceScenePath !== undefined) {
+        const source = resolveProjectFile(projectPath, instanceScenePath);
+        if (!statSync(source, { throwIfNoEntry: false })?.isFile()) {
+          return createErrorResponse(`Source scene file does not exist: ${instanceScenePath}`);
+        }
+        if (realpathSync(source) === realpathSync(destination)) {
+          return createErrorResponse('A scene cannot instance itself.');
+        }
+        sourcePath = `res://${relative(projectPath, source).replace(/\\/g, '/')}`;
       }
-
-      if (args.properties) {
-        params.properties = args.properties;
-      }
-
-      // Execute the operation
-      const { stdout } = await this.executeOperation('add_node', params, args.projectPath);
-
-
+      const { stdout } = await this.executeOperation('add_node', {
+        scenePath: sourcePath ? `res://${relative(projectPath, destination).replace(/\\/g, '/')}` : scenePath,
+        nodeType,
+        instanceScenePath: sourcePath,
+        nodeName,
+        parentNodePath,
+        properties,
+      }, projectPath);
+      const summary = sourcePath
+        ? `Scene '${sourcePath}' instanced as '${nodeName}' in '${scenePath}'.`
+        : `Node '${nodeName}' of type '${nodeType}' added successfully to '${scenePath}'.`;
       return {
         content: [
           {
             type: 'text',
-            text: `Node '${args.nodeName}' of type '${args.nodeType}' added successfully to '${args.scenePath}'.\n\nOutput: ${stdout}`,
+            text: `${summary}\n\nOutput: ${stdout}`,
           },
         ],
       };
@@ -5247,13 +5236,18 @@ export class GodotServer {
   }
 
   private async handleGetProjectDiagnostics(args: OperationParams = {}) {
-    const { projectPath, scope, scriptPaths, importProject = true, limit = 10 } = normalizeParameters(args);
+    const { projectPath, scope, scriptPaths, scenePaths, importProject = true, limit = 10 } = normalizeParameters(args);
     if (typeof projectPath !== 'string' || !validatePath(projectPath)) return createErrorResponse('Invalid projectPath.');
     if (typeof importProject !== 'boolean') return createErrorResponse('importProject must be a boolean.');
     if (!Number.isInteger(limit) || limit < 1 || limit > 50) return createErrorResponse('limit must be an integer from 1 to 50.');
     if (scope !== undefined && scope !== 'changed' && scope !== 'all') return createErrorResponse('scope must be "changed" or "all".');
-    if (scriptPaths !== undefined && (!Array.isArray(scriptPaths) || scriptPaths.length < 1 || scriptPaths.length > 60 || !scriptPaths.every(path => typeof path === 'string' && path.length > 0))) {
-      return createErrorResponse('scriptPaths must contain 1 to 60 nonempty paths.');
+    if (scenePaths !== undefined && (!Array.isArray(scenePaths) || scenePaths.length < 1 || scenePaths.length > MAX_SCENE_DIAGNOSTIC_PATHS
+      || !scenePaths.every(path => typeof path === 'string' && path.length <= MAX_SCENE_DIAGNOSTIC_PATH_LENGTH
+        && /\.(?:tscn|scn)$/i.test(path) && !/^(?:[\\/]|[a-z]:)/i.test(path.replace(/^res:\/\//, ''))))) {
+      return createErrorResponse(`scenePaths must contain 1 to ${MAX_SCENE_DIAGNOSTIC_PATHS} project-relative or res:// .tscn or .scn paths of at most ${MAX_SCENE_DIAGNOSTIC_PATH_LENGTH} characters each.`);
+    }
+    if (scriptPaths !== undefined && (!Array.isArray(scriptPaths) || scriptPaths.length < 1 || !scriptPaths.every(path => typeof path === 'string' && path.length > 0))) {
+      return createErrorResponse('scriptPaths must contain nonempty paths.');
     }
 
     const summarize = (diagnostics: ScriptDiagnostic[], truncated = false, diagnosticCount = diagnostics.length) => {
@@ -5287,6 +5281,8 @@ export class GodotServer {
         status: checks.filesWithErrors > 0 ? 'errors' : checks.allValid ? 'ok' : 'incomplete',
         scope: checks.scope,
         fileCount: checks.fileCount,
+        checkedCount: checks.checkedCount,
+        uncheckedCount: checks.uncheckedCount,
         filesWithErrors: checks.filesWithErrors,
         ...summarize(checks.results.flatMap(result => {
           if (!result.checked) return [{ file: result.scriptPath, message: result.error ?? 'Script check did not complete.' }];
@@ -5308,7 +5304,17 @@ export class GodotServer {
       } else {
         runtime = { status: 'unavailable', reason: 'No retained run for this project.' };
       }
-      return { content: [{ type: 'text', text: JSON.stringify({ import: imported, scripts, runtime }) }] };
+      let scenes;
+      if (scenePaths !== undefined) {
+        const paths = scenePaths.map((path: string) => `res://${relative(canonical, resolveProjectFile(canonical, path)).replace(/\\/g, '/')}`);
+        try {
+          scenes = await diagnoseProjectScenes(canonical, this.engineExecutable(), paths, limit);
+        } catch (error) {
+          scenes = { status: 'unavailable', checkedCount: 0, failedCount: 0, skippedCount: paths.length,
+            error: (error instanceof Error ? error.message : String(error)).slice(0, 800) };
+        }
+      }
+      return { content: [{ type: 'text', text: JSON.stringify({ import: imported, scripts, runtime, scenes }) }] };
     } catch (error) {
       return createErrorResponse(`Project diagnostics failed: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -6288,10 +6294,11 @@ export class GodotServer {
   private async handleGameAwaitSignal(args: any) {
     args = normalizeParameters(args || {});
     if (!args.nodePath || !args.signalName) return createErrorResponse('nodePath and signalName are required.');
-    const timeout = (args.timeout || 10) * 1000 + 2000;
+    const seconds = args.timeout === undefined ? 10 : args.timeout;
+    if (!Number.isFinite(seconds) || seconds <= 0 || seconds > 120) return createErrorResponse('timeout must be greater than 0 and at most 120 seconds.');
     return this.gameCommand('await_signal', args, a => ({
-      node_path: a.nodePath, signal_name: a.signalName, timeout: a.timeout || 10,
-    }), timeout);
+      node_path: a.nodePath, signal_name: a.signalName, timeout: seconds,
+    }), seconds * 1000 + 2000);
   }
 
   private async handleGameScript(args: any) {
@@ -6704,18 +6711,12 @@ export class GodotServer {
   // --- Batch 4: Editor/Headless + Localization + Resource ---
   private async handleRenameFile(args: any) {
     args = normalizeParameters(args || {});
-    if (!args.projectPath || !args.filePath || !args.newPath) return createErrorResponse('projectPath, filePath, and newPath are required.');
-    if (!validatePath(args.projectPath) || !validatePath(args.filePath) || !validatePath(args.newPath)) return createErrorResponse('Invalid path.');
-    const projectFile = join(args.projectPath, 'project.godot');
-    if (!existsSync(projectFile)) return createErrorResponse(`Not a valid Godot project: ${args.projectPath}`);
-    const srcFull = resolveProjectFile(args.projectPath, args.filePath);
-    const dstFull = resolveProjectFile(args.projectPath, args.newPath);
-    if (!existsSync(srcFull)) return createErrorResponse(`File not found: ${args.filePath}`);
     try {
-      const dstDir = dirname(dstFull);
-      if (!existsSync(dstDir)) mkdirSync(dstDir, { recursive: true });
-      renameSync(srcFull, dstFull);
-      return { content: [{ type: 'text', text: `Renamed ${args.filePath} → ${args.newPath}` }] };
+      const result = await moveProjectResource(args, async () => {
+        if (!this.godotPath) await this.detectGodotPath();
+        return this.engineExecutable();
+      });
+      return { content: [{ type: 'text', text: JSON.stringify(result) }] };
     } catch (error: any) {
       return createErrorResponse(`rename_file failed: ${error?.message || 'Unknown error'}`);
     }
@@ -6728,42 +6729,6 @@ export class GodotServer {
       projectPath: a.projectPath,
       params: { resourcePath: a.resourcePath, action: a.action, ...(a.properties ? { properties: a.properties } : {}) },
     }));
-  }
-
-  private async runGdScriptCheck(
-    projectPath: string,
-    scriptFull: string
-  ): Promise<{ completed: boolean; errors: ReturnType<typeof parseGodotScriptDiagnostics>; error?: string; hint?: string }> {
-    const scriptRes = `res://${relative(projectPath, scriptFull).replace(/\\/g, '/')}`;
-    let stderr: string;
-    try {
-      const result = await execFileAsync(
-        this.engineExecutable(),
-        ['--headless', '--path', projectPath, '--script', this.validateScriptPath, '--', scriptRes],
-        { timeout: 30000, maxBuffer: 16 * 1024 * 1024, windowsHide: true }
-      );
-      stderr = result.stderr;
-    } catch (error: any) {
-      const aborted = error?.killed === true || error?.signal != null ||
-        error?.code === 'ETIMEDOUT' || error?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
-      if (aborted) return { completed: false, errors: [], error: 'Godot timed out or produced too much output' };
-      const detail = (error?.stderr || error?.stdout || error?.message || 'Unknown error').trim();
-      return { completed: false, errors: [], error: detail.split(/\r?\n/).slice(-6).join(' ') };
-    }
-    const report = /^MCP_VALIDATE_BEGIN\r?\n([\s\S]*?)^MCP_VALIDATE_END (valid|invalid|unloaded)\r?$/m.exec(stderr);
-    if (!report) return { completed: false, errors: [], error: 'Godot did not complete the script check' };
-    // Loading may run static initializers. Their runtime messages are separate from compilation.
-    const compilerOutput = report[1].replace(/^SCRIPT ERROR:(?!\s*(?:Parse|Compile) Error:).*$/gm, '');
-    const errors = parseGodotScriptDiagnostics(compilerOutput);
-    if (errors.length === 0 && report[2] === 'unloaded')
-      return { completed: false, errors: [], error: `Godot could not load ${scriptRes}` };
-    if (errors.length === 0 && report[2] === 'invalid')
-      errors.push({ file: scriptRes, message: 'Godot rejected the script without a diagnostic.' });
-    const unresolvedName = errors.some(({ message }) => /Identifier .+ not declared|Could not find (?:type|base class)/i.test(message));
-    const hint = unresolvedName && !existsSync(join(projectPath, '.godot', 'global_script_class_cache.cfg'))
-      ? 'If the missing name is a project class_name, run import_project_assets to build the Godot class cache, then validate again.'
-      : undefined;
-    return { completed: true, errors, hint };
   }
 
   private async handleValidateScript(args: any) {
@@ -6779,14 +6744,14 @@ export class GodotServer {
       await this.detectGodotPath();
       if (!this.godotPath) return createErrorResponse('Could not find a valid Godot executable path');
     }
-    const check = await this.runGdScriptCheck(args.projectPath, scriptFull);
-    if (!check.completed)
+    const [check] = await checkGdScripts(this.engineExecutable(), this.validateScriptPath, args.projectPath, [args.scriptPath]);
+    if (!check.checked)
       return createErrorResponse(`validate_script could not check the script; ${check.error}`);
     return {
       content: [
         {
           type: 'text',
-          text: JSON.stringify({ valid: check.errors.length === 0, scriptPath: args.scriptPath, errorCount: check.errors.length, errors: check.errors, hint: check.hint }),
+          text: JSON.stringify({ valid: check.valid, scriptPath: args.scriptPath, errorCount: check.errorCount, errors: check.errors, hint: check.hint }),
         },
       ],
     };
@@ -6851,7 +6816,7 @@ export class GodotServer {
   }
 
   private async checkProjectScripts(args: OperationParams, diagnosticLimit?: number, fallbackToAll = false): Promise<
-    { scope: string; fileCount: number; filesWithErrors: number; allValid: boolean; results: ProjectScriptCheck[] } | { error: string }
+    { scope: string; fileCount: number; checkedCount: number; uncheckedCount: number; filesWithErrors: number; allValid: boolean; results: ProjectScriptCheck[] } | { error: string }
   > {
     let scope: string;
     let candidates: string[];
@@ -6877,7 +6842,6 @@ export class GodotServer {
     }
 
     const results: ProjectScriptCheck[] = [];
-    let filesWithErrors = 0;
     const toCheck: string[] = [];
     for (const rel of candidates) {
       if (!/\.gd$/i.test(rel) || !validatePath(rel)) {
@@ -6896,22 +6860,12 @@ export class GodotServer {
       toCheck.push(rel);
     }
 
-    const MAX_BATCH = 60;
-    if (toCheck.length > MAX_BATCH)
-      return { error: `Too many scripts to validate (${toCheck.length} > ${MAX_BATCH}). Narrow the scope or pass an explicit scriptPaths list.` };
-
-    for (const rel of toCheck) {
-      const check = await this.runGdScriptCheck(args.projectPath, resolveProjectFile(args.projectPath, rel));
-      if (!check.completed) {
-        results.push({ scriptPath: rel, checked: false, error: check.error });
-      } else {
-        if (check.errors.length > 0) filesWithErrors++;
-        const errors = diagnosticLimit === undefined ? check.errors : check.errors.slice(0, diagnosticLimit);
-        results.push({ scriptPath: rel, checked: true, valid: check.errors.length === 0, errorCount: check.errors.length, errors, hint: check.hint });
-      }
-    }
-
-    return { scope, fileCount: results.length, filesWithErrors, allValid: filesWithErrors === 0 && results.every(result => result.checked), results };
+    const checks = await checkGdScripts(this.engineExecutable(), this.validateScriptPath, args.projectPath, toCheck, diagnosticLimit);
+    for (const check of checks) results.push(check);
+    const checkedCount = checks.filter(check => check.checked).length;
+    const uncheckedCount = results.length - checkedCount;
+    const filesWithErrors = checks.filter(check => check.valid === false).length;
+    return { scope, fileCount: results.length, checkedCount, uncheckedCount, filesWithErrors, allValid: !filesWithErrors && !uncheckedCount, results };
   }
 
   private async handleCreateScript(args: any) {

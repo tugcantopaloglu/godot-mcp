@@ -2,6 +2,8 @@
 extends SceneTree
 @warning_ignore_start("untyped_declaration", "inference_on_variant", "unsafe_property_access", "unsafe_method_access", "unsafe_cast", "unsafe_call_argument", "return_value_discarded", "narrowing_conversion", "int_as_enum_without_cast")
 
+const SceneDependencies = preload("scene_dependencies.gd")
+
 # Debug mode flag
 var debug_mode = false
 
@@ -266,21 +268,32 @@ func _node_script_path(node: Node, scene_path: String) -> String:
     return script_path.substr(scene_path.length()) if not scene_path.is_empty() and script_path.begins_with(scene_path + "::") else script_path
 
 
-func _save_verified_node(scene_root: Node, node: Node, path: String, properties: Dictionary) -> bool:
+func _save_verified_node(scene_root: Node, node: Node, path: String, properties: Dictionary, instance_scene_path: String = "") -> bool:
     var node_path := scene_root.get_path_to(node)
     var node_class := node.get_class()
     var script_path := _node_script_path(node, scene_root.scene_file_path)
     var node_name := node.name
-    return _save_scene_tree(scene_root, path, func(_scene: PackedScene, restored_root: Node) -> String:
+    return _save_scene_tree(scene_root, path, func(scene: PackedScene, restored_root: Node) -> String:
         var restored := restored_root.get_node_or_null(node_path)
         if restored == null or restored.name != node_name or restored.get_class() != node_class:
             return "expected node %s of type %s" % [node_path, node_class]
+        if not instance_scene_path.is_empty() and not _has_scene_link(scene, node_path, instance_scene_path):
+            return "expected node %s to remain linked to %s" % [node_path, instance_scene_path]
         if _node_script_path(restored, restored_root.scene_file_path) != script_path:
             return "script on node %s did not persist" % node_path
         for property in properties:
             if not property in restored or not _scene_values_match(properties[property], restored.get(property)):
                 return "property '%s' on node %s did not persist with the requested value" % [property, node_path]
         return "")
+
+
+func _has_scene_link(scene: PackedScene, node_path: NodePath, source_path: String) -> bool:
+    var state := scene.get_state()
+    for index in range(state.get_node_count()):
+        if String(state.get_node_path(index)).trim_prefix("./") == String(node_path):
+            var instance := state.get_node_instance(index)
+            return instance != null and instance.resource_path == source_path
+    return false
 
 
 func _scene_values_match(expected: Variant, actual: Variant) -> bool:
@@ -322,14 +335,22 @@ func create_scene(params):
 
 func add_node(params):
     var path = _resource_path(params.scene_path)
+    var instance_path: String = params.get("instance_scene_path", "")
+    if not instance_path.is_empty():
+        instance_path = _resource_path(instance_path).simplify_path()
+        if SceneDependencies.references(instance_path, path):
+            printerr("Instancing %s in %s would create a scene dependency cycle" % [instance_path, path])
+            quit(1)
+            return
     var scene_root = _load_scene_root(path)
     if scene_root == null:
         quit(1)
         return
     var parent_path = params.get("parent_node_path", "root")
-    var parent = _resolve_scene_node(scene_root, parent_path)
-    if parent == null:
-        printerr("Parent node not found: " + parent_path)
+    var node_path_value := NodePath(parent_path)
+    var parent = _resolve_scene_node(scene_root, parent_path) if not node_path_value.is_absolute() and node_path_value.get_subname_count() == 0 else null
+    if parent == null or (parent != scene_root and not scene_root.is_ancestor_of(parent)):
+        printerr("Parent node not found in the scene: " + parent_path)
         scene_root.free()
         quit(1)
         return
@@ -339,7 +360,15 @@ func add_node(params):
         scene_root.free()
         quit(1)
         return
-    var new_node = _instantiate_node(params.node_type)
+    var new_node: Node
+    if instance_path.is_empty():
+        new_node = _instantiate_node(params.node_type)
+    else:
+        var source_scene := ResourceLoader.load(instance_path, "PackedScene") as PackedScene
+        if source_scene != null and source_scene.can_instantiate():
+            new_node = source_scene.instantiate(PackedScene.GEN_EDIT_STATE_INSTANCE)
+        if new_node == null:
+            printerr("Failed to instantiate scene: " + instance_path)
     if new_node == null:
         scene_root.free()
         quit(1)
@@ -351,14 +380,20 @@ func add_node(params):
     var saved := _set_properties(new_node, params.get("properties", {}), expected_properties)
     var node_path := str(scene_root.get_path_to(new_node))
     var node_class: String = new_node.get_class()
-    saved = saved and _save_verified_node(scene_root, new_node, path, expected_properties)
+    saved = saved and _save_verified_node(scene_root, new_node, path, expected_properties, instance_path)
     scene_root.free()
     if not saved:
         quit(1)
         return
-    print("Node '%s' of type '%s' added successfully" % [node_name, params.node_type])
-    _report_scene_write(path, {"checks": ["node", "properties"], "nodePath": node_path,
-        "nodeType": node_class, "properties": expected_properties.keys()})
+    var evidence := {"checks": ["node", "properties"], "nodePath": node_path,
+        "nodeType": node_class, "properties": expected_properties.keys()}
+    if not instance_path.is_empty():
+        evidence["checks"].append("instanceScene")
+        evidence["instanceScenePath"] = instance_path
+        print("Scene '%s' instanced as '%s'" % [instance_path, node_name])
+    else:
+        print("Node '%s' of type '%s' added successfully" % [node_name, params.node_type])
+    _report_scene_write(path, evidence)
 
 
 func load_sprite(params):

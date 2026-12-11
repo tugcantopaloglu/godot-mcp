@@ -32,6 +32,13 @@ try {
     path.join(__dirname, '..', 'build', 'scripts', 'validate_script.gd')
   );
 
+  for (const script of ['diagnose_scenes.gd', 'scene_dependencies.gd']) {
+    fs.copyFileSync(
+      path.join(__dirname, '..', 'src', 'scripts', script),
+      path.join(__dirname, '..', 'build', 'scripts', script),
+    );
+  }
+
   console.log('Successfully copied scripts to build/scripts');
 } catch (error) {
   console.error('Error copying scripts:', error);

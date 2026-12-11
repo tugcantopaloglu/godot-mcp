@@ -19,6 +19,8 @@ export const PARAMETER_MAPPINGS: Record<string, string> = {
   'timeout_ms': 'timeoutMs',
   'import_project': 'importProject',
   'scene_path': 'scenePath',
+  'instance_scene_path': 'instanceScenePath',
+  'scene_paths': 'scenePaths',
   'root_node_type': 'rootNodeType',
   'parent_node_path': 'parentNodePath',
   'node_type': 'nodeType',

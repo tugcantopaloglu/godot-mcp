@@ -26,17 +26,21 @@ func _initialize() -> void:
 	for key: String in _autoload_settings:
 		ProjectSettings.set_setting(key, _autoload_settings[key])
 	var args := OS.get_cmdline_user_args()
-	if args.size() != 1:
-		printerr("Expected one GDScript resource path after --")
+	if args.size() < 2:
+		printerr("Expected a report identifier and GDScript resource paths after --")
 		quit(1)
 		return
 
-	printerr("MCP_VALIDATE_BEGIN")
-	var script := ResourceLoader.load(args[0], "GDScript", ResourceLoader.CACHE_MODE_IGNORE) as GDScript
-	if script == null:
-		printerr("MCP_VALIDATE_END unloaded")
-	elif script.can_instantiate():
-		printerr("MCP_VALIDATE_END valid")
-	else:
-		printerr("MCP_VALIDATE_END invalid")
+	for index in range(1, args.size()):
+		var marker := "%s %d" % [args[0], index - 1]
+		printerr(marker, " BEGIN")
+		var script := ResourceLoader.load(args[index], "GDScript", ResourceLoader.CACHE_MODE_IGNORE_DEEP) as GDScript
+		if script == null:
+			printerr(marker, " END unloaded")
+			break
+		elif script.can_instantiate():
+			printerr(marker, " END valid")
+		else:
+			printerr(marker, " END invalid")
+			break
 	quit()
