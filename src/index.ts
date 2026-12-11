@@ -37,6 +37,7 @@ import { runProjectTests } from './project-tests.js';
 import { diagnoseProjectScenes, MAX_SCENE_DIAGNOSTIC_PATHS, MAX_SCENE_DIAGNOSTIC_PATH_LENGTH } from './project-scene-diagnostics.js';
 import { moveProjectResource } from './resource-move.js';
 import { runDotnetBuild } from './dotnet-build.js';
+import { GdscriptLspPool, LSP_ACTIONS, queryGdscript, renameGdscriptSymbol } from './gdscript-lsp.js';
 import { frameImage, MAX_MOVIE_FPS, MAX_MOVIE_FRAMES, MAX_RETURNED_FRAMES, planMovie, prepareMovieOutput, readMovieResult, runMovie } from './movie-capture.js';
 import { MAX_BATCH_OPERATIONS, BATCH_TOOLS, planBatch, readBatchResults } from './scene-batch.js';
 import { tmpdir } from 'os';
@@ -209,6 +210,8 @@ export class GodotServer {
   private activeProcess: GodotProcess | null = null;
   private lastOutput: GodotOutput | null = null;
   private projectChange: Promise<void> = Promise.resolve();
+  /** Headless editors serving the GDScript language server, one per project, closed when idle. */
+  private lspSessions = new GdscriptLspPool();
   private shuttingDown = false;
   private godotPath: string | null = null;
   private readonly activeImports = new Map<string, ReturnType<GodotServer['runProjectImport']>>();
@@ -694,6 +697,7 @@ export class GodotServer {
         if (this.interactionAutoload) this.removeInteractionServer(this.interactionAutoload.projectPath);
       });
     } finally {
+      await this.lspSessions.closeAll();
       await this.server.close();
     }
   }
@@ -3239,6 +3243,40 @@ export class GodotServer {
           },
         },
         {
+          name: 'gdscript_lsp',
+          description: 'Find GDScript definitions, references and docs, or a script outline',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: { type: 'string', description: 'Godot project path' },
+              scriptPath: { type: 'string', description: '.gd file to ask about' },
+              action: { type: 'string', enum: LSP_ACTIONS, description: 'symbols needs no position; the others need symbol or line' },
+              symbol: { type: 'string', description: 'Name to look up; without line, its declaration or first use' },
+              line: { type: 'integer', minimum: 1, description: '1-based line of the symbol' },
+              column: { type: 'integer', minimum: 1, description: '1-based column, when symbol is not given' },
+              maxResults: { type: 'integer', minimum: 1, maximum: 500, default: 100, description: 'Most locations or symbols to return' },
+            },
+            required: ['projectPath', 'scriptPath', 'action'],
+          },
+        },
+        {
+          name: 'gdscript_rename',
+          description: 'Rename a GDScript symbol everywhere it is used; previews unless apply',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: { type: 'string', description: 'Godot project path' },
+              scriptPath: { type: 'string', description: '.gd file where the symbol appears' },
+              symbol: { type: 'string', description: 'Current name; without line, its declaration or first use' },
+              line: { type: 'integer', minimum: 1, description: '1-based line of the symbol' },
+              column: { type: 'integer', minimum: 1, description: '1-based column, when symbol is not given' },
+              newName: { type: 'string', description: 'New identifier' },
+              apply: { type: 'boolean', default: false, description: 'Write the edits; false returns a preview' },
+            },
+            required: ['projectPath', 'scriptPath', 'newName'],
+          },
+        },
+        {
           name: 'create_script',
           description: 'Create a GDScript file from a template',
           inputSchema: {
@@ -3972,6 +4010,10 @@ export class GodotServer {
         return await this.handleValidateScript(toolArgs);
       case 'validate_scripts':
         return await this.handleValidateScripts(toolArgs);
+      case 'gdscript_lsp':
+        return await this.handleGdscriptLsp('gdscript_lsp', toolArgs);
+      case 'gdscript_rename':
+        return await this.handleGdscriptLsp('gdscript_rename', toolArgs);
       case 'create_script':
         return await this.handleCreateScript(toolArgs);
       case 'manage_scene_signals':
@@ -5351,6 +5393,22 @@ export class GodotServer {
       return { content: [{ type: 'text', text: JSON.stringify(report) }], ...(report.success ? {} : { isError: true }) };
     } catch (error: unknown) {
       return createErrorResponse(`batch_scene_operations failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private async handleGdscriptLsp(toolName: string, args: any) {
+    args = normalizeParameters(args || {});
+    if (typeof args.projectPath !== 'string' || !args.projectPath) return createErrorResponse('projectPath is required.');
+    if (!existsSync(join(args.projectPath, 'project.godot'))) return createErrorResponse(`Not a valid Godot project: ${args.projectPath}`);
+    try {
+      if (!this.godotPath) await this.detectGodotPath();
+      if (!this.godotPath) return createErrorResponse('Could not find a valid Godot executable path.');
+      const result = toolName === 'gdscript_rename'
+        ? await renameGdscriptSymbol(this.lspSessions, this.engineExecutable(), args)
+        : await queryGdscript(this.lspSessions, this.engineExecutable(), args);
+      return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+    } catch (error: unknown) {
+      return createErrorResponse(`${toolName} failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 

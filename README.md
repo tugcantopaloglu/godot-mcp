@@ -8,7 +8,7 @@
 [![](https://img.shields.io/badge/TypeScript-3178C6?style=flat&logo=typescript&logoColor=white 'TypeScript')](https://www.typescriptlang.org/)
 [![](https://img.shields.io/badge/License-MIT-red.svg 'MIT License')](https://opensource.org/licenses/MIT)
 
-A comprehensive [Model Context Protocol](https://modelcontextprotocol.io/introduction) (MCP) server that gives AI assistants **full control** over the Godot game engine. **165 tools** spanning networking, 3D/2D rendering, UI controls, audio effects, animation trees, file I/O, runtime code execution, property inspection, scene manipulation, signal management, physics, project creation, and more.
+A comprehensive [Model Context Protocol](https://modelcontextprotocol.io/introduction) (MCP) server that gives AI assistants **full control** over the Godot game engine. **167 tools** spanning networking, 3D/2D rendering, UI controls, audio effects, animation trees, file I/O, runtime code execution, property inspection, scene manipulation, signal management, physics, project creation, and more.
 
 ## Acknowledgments
 
@@ -16,7 +16,7 @@ This project is built upon and extends [godot-mcp](https://github.com/Coding-Sol
 
 ## What's New (Improvements Over Original)
 
-The original godot-mcp provided 20 tools for basic project management and scene creation. This fork extends it to **165 tools** with the following major additions:
+The original godot-mcp provided 20 tools for basic project management and scene creation. This fork extends it to **167 tools** with the following major additions:
 
 ### Unreleased
 
@@ -26,6 +26,7 @@ The original godot-mcp provided 20 tools for basic project management and scene 
 - `dotnet_build` builds a C# project with the .NET SDK and returns compiler errors and warnings with file, line, column and code. It names a missing SDK before running MSBuild.
 - `batch_scene_operations` runs up to 50 scene and resource edits in one Godot launch instead of one launch each. Each edit sees the files written by the ones before it, so a batch can create a scene and then instance it elsewhere. All entries are checked before Godot starts, and the result reports each edit as `ok`, `failed` or `not_run`.
 - `capture_movie` records a run with Godot's Movie Maker at a fixed frame rate, so game time follows the frame count instead of the machine's speed. It writes a PNG per frame (plus a WAV of the audio) or an MJPEG `.avi`, and returns a few frames as images. See [Recording frames](#recording-frames).
+- `gdscript_lsp` asks Godot's GDScript language server for a symbol's definition, references or hover documentation, or a script's outline. `gdscript_rename` renames a symbol in every script that uses it, previewing the edits until `apply` is true and listing mentions the language server could not resolve. See [GDScript code intelligence](#gdscript-code-intelligence).
 - The server sends instructions with the initialize result: check APIs with `lookup_godot_api`, edit scenes with the scene tools, validate after writing scripts, and run the game before using `game_*` tools. Clients that defer tool definitions show these before any schema.
 
 ### New in 3.4
@@ -134,6 +135,8 @@ For local exports, install the export templates matching your engine in Godot's
 ### GDScript Diagnostics
 - **`validate_script`** - Check a single GDScript file for syntax and type errors headlessly, returning `{ valid, errors: [{ message, file, line }] }`
 - **`validate_scripts`** - Batch-validate all git-changed `.gd` files (or the whole project), so an agent can verify its edits before running the game
+- **`gdscript_lsp`** - Find where a symbol is defined or used, read its documentation, or list a script's functions, signals and variables, from Godot's own language server
+- **`gdscript_rename`** - Rename a function, variable, signal or class across the project, with a preview first
 
 ### Camera, Physics & Audio
 - **`game_get_camera`** / **`game_set_camera`** - Query and control 2D/3D cameras
@@ -251,7 +254,7 @@ For local exports, install the export templates matching your engine in Godot's
 - **PackedArray serialization** - Proper JSON arrays instead of string fallback
 - **Graceful error handling** - Scene read fallback to raw .tscn text on missing dependencies
 
-## All 165 Tools
+## All 167 Tools
 
 ### Project Management (10 tools)
 | Tool | Description |
@@ -479,7 +482,7 @@ For local exports, install the export templates matching your engine in Godot's
 | `game_audio_bus_layout` | Create/remove/reorder audio buses and routing |
 | `game_audio_spatial` | Configure AudioStreamPlayer3D spatial properties |
 
-### Editor & Project Tools (16 tools)
+### Editor & Project Tools (18 tools)
 | Tool | Description |
 |------|-------------|
 | `rename_file` | Preview or apply a resource move with its metadata and supported references |
@@ -487,6 +490,8 @@ For local exports, install the export templates matching your engine in Godot's
 | `create_script` | Create a GDScript file from a template |
 | `validate_script` | Check a GDScript file for syntax/type errors (headless) |
 | `validate_scripts` | Batch-check GDScript files (git-changed by default, or all) |
+| `gdscript_lsp` | Definitions, references, hover docs and script outlines from the GDScript language server |
+| `gdscript_rename` | Rename a GDScript symbol across the project, previewing until `apply` is true |
 | `get_project_diagnostics` | Collect import, GDScript, targeted scene and retained runtime diagnostics |
 | `run_project_tests` | Run a headless GUT or gdUnit4 suite and report results |
 | `manage_scene_signals` | List/add/remove signal connections in .tscn files |
@@ -823,6 +828,35 @@ GPU renderer: Godot 4.8 crashes on the first frame under `--headless`, so the ga
 runs in a window, which starts hidden on Windows. On Linux without a display the
 tool refuses to start; run the MCP server under `xvfb-run` there. The capture
 runs apart from `run_project` and does not open the interaction bridge.
+
+### GDScript code intelligence
+
+`gdscript_lsp` and `gdscript_rename` start a headless Godot editor with its GDScript
+language server for the project and keep it open for later calls. Godot parses every
+script at startup, so answers cover files that were never opened. Before each call the
+server resends the scripts that changed on disk. A new, renamed or deleted
+`class_name` starts a fresh editor, because a headless editor reads global class
+names only at startup. An editor closes after five idle minutes, and at most two
+stay open.
+
+Name the place to ask about with `symbol`, optionally with `line`, or with `line`
+and `column`. Lines and columns start at 1, and columns count characters, with a
+tab as one. A `symbol` without `line` resolves to its declaration in the script, or
+else its first use outside comments. `gdscript_lsp` takes an `action`:
+
+- `definition` returns where the symbol is declared, as `res://` file, line, column and the line's text.
+- `references` returns every use the analyzer can resolve, including the declaration.
+- `hover` returns the signature and documentation as Markdown.
+- `symbols` returns the script's outline: functions, signals, variables, constants, enums and inner classes with their lines.
+
+`gdscript_rename` returns the edits per file as before and after lines without
+writing anything. Pass `apply: true` to write them. Before writing, it checks that
+every edit replaces exactly the old name and that no file changed since the language
+server read it. If either check fails, nothing is written. The language server only
+renames uses it can resolve statically. `unresolvedMentions` lists every other place
+the old name appears in scripts, scenes, resources and `project.godot`, such as
+untyped calls, `has_method("name")` strings and scene signal connections, for review
+by hand.
 
 ### Testing and API lookup
 
