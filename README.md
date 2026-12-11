@@ -18,7 +18,7 @@ This project is built upon and extends [godot-mcp](https://github.com/Coding-Sol
 
 The original godot-mcp provided 20 tools for basic project management and scene creation. This fork extends it to **170 tools** with the following major additions:
 
-### Unreleased
+### New in 3.5
 
 - `add_node` can place a linked scene instance with per-instance property overrides. `rename_file` can preview a move, carry its UID and update static references.
 - `get_project_diagnostics` accepts targeted scene paths. Script validation processes large projects in batches. Runtime signal waits return their arguments, and UI inspection respects parent visibility.
@@ -552,7 +552,7 @@ npm install -g @tugcantopaloglu/godot-mcp
 
 Set your MCP client's command to `godot-mcp` with an empty `args` array, and make
 sure the npm global bin directory is on the client's `PATH`. To install a specific
-release, use `npm install -g @tugcantopaloglu/godot-mcp@3.4.0`.
+release, use `npm install -g @tugcantopaloglu/godot-mcp@3.5.0`.
 
 The [configuration examples](#configuration) use `npx` to fetch and run the npm
 package when the client starts. You can use them directly without a global install.
@@ -574,7 +574,7 @@ the repository's `build/index.js` as the only argument.
 Set `GODOT_PATH` in the `env` object if the server cannot find your Godot executable.
 If your client cannot start `npx` on Windows, use `cmd.exe` as the command with
 `["/d", "/c", "npx", "--yes", "@tugcantopaloglu/godot-mcp@latest"]` as the arguments.
-Replace `@latest` with a version such as `@3.4.0` to pin an `npx` configuration.
+Replace `@latest` with a version such as `@3.5.0` to pin an `npx` configuration.
 
 ### Claude Code
 
