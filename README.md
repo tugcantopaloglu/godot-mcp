@@ -38,10 +38,12 @@ The original godot-mcp provided 20 tools for basic project management and scene 
 - **Paged `get_debug_output`** - Each call returns only the output and error lines it has not returned before, one bounded page per stream, instead of resending everything captured since the game started. `stop_project` returns its final output the same way. See [Running and diagnosing a game](#running-and-diagnosing-a-game).
 - **Warning-free runtime bridge** - `mcp_interaction_server.gd` no longer raises GDScript shadowing or integer-as-enum warnings in the projects it is injected into.
 
-### Godot 4.7.2
+### Godot 4.8
 
-Generated export workflows and Dockerfiles target Godot 4.7.2 stable by default.
+Generated export workflows and Dockerfiles target Godot 4.8 stable by default.
 Pass `godotVersion` to either generator to build with a different engine version.
+C# projects created with Godot 4.8 target .NET 10 (`net10.0`), which Godot 4.8 requires;
+projects created with Godot 4.4 to 4.7 keep .NET 8.
 For local exports, install the export templates matching your engine in Godot's
 **Editor > Manage Export Templates**.
 
@@ -118,7 +120,7 @@ For local exports, install the export templates matching your engine in Godot's
 - **`manage_export_presets`** - Create or modify export preset configuration
 
 ### .NET / C# Support
-- **`create_project`** with `dotnet: true` - Scaffold a Godot .NET project (`.csproj` with `Godot.NET.Sdk` matched to your Godot version, plus the `"C#"` feature flag)
+- **`create_project`** with `dotnet: true` - Scaffold a Godot .NET project (`.csproj` with the `Godot.NET.Sdk` version and .NET target framework matched to your Godot version, plus the `"C#"` feature flag)
 - **`create_csharp_script`** - Generate an idiomatic C# script (partial class, correct `_Ready`/`_Process` override signatures); the class name is kept in sync with the file name so Godot can attach it
 - **`get_project_info`** reports an `isDotnet` field
 
@@ -507,8 +509,8 @@ For local exports, install the export templates matching your engine in Godot's
 
 ## Requirements
 
-- [Godot Engine](https://godotengine.org/download) 4.4 or later. The current integration target is Godot 4.7.2 stable.
-- (Optional) [.NET SDK](https://dotnet.microsoft.com/download) 8.0+ and the Godot .NET (C#) build, only if you use `create_project`'s `dotnet: true` flag or `create_csharp_script`
+- [Godot Engine](https://godotengine.org/download) 4.4 or later. The current integration target is Godot 4.8 stable.
+- (Optional) [.NET SDK](https://dotnet.microsoft.com/download) 10.0+ for Godot 4.8 (8.0+ for Godot 4.4 to 4.7) and the Godot .NET (C#) build, only if you use `create_project`'s `dotnet: true` flag or `create_csharp_script`
 - [Node.js](https://nodejs.org/) >= 18.0.0
 - An AI assistant that supports MCP (Claude Code, Cline, Cursor, etc.)
 
@@ -812,7 +814,7 @@ npm test
 npm audit --audit-level=moderate
 ```
 
-CI runs on Node.js 22 and 24 on Linux, and on Node.js 24 on Windows. The Linux Node.js 22 job runs the integration tests against Godot 4.7.2.
+CI runs on Node.js 22 and 24 on Linux, and on Node.js 24 on Windows. The Linux Node.js 22 job runs the integration tests against Godot 4.8.
 `npm test` builds the server first so executable-entry tests use current code.
 Tests include real MCP requests over the SDK's in-memory transport, filesystem
 boundary checks, symbolic link escapes, project scaffolding, schema validation

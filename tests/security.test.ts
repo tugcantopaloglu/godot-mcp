@@ -103,6 +103,20 @@ describe('MCP filesystem boundaries', () => {
     expect(result.isError).not.toBe(true);
     expect(readFileSync(join(destination, 'project.godot'), 'utf8')).toContain('PackedStringArray("4.7", "C#")');
     expect(readFileSync(join(destination, 'Scaffold.csproj'), 'utf8')).toContain('Godot.NET.Sdk/4.7.2');
+    expect(readFileSync(join(destination, 'Scaffold.csproj'), 'utf8')).toContain('<TargetFramework>net8.0</TargetFramework>');
+    version.mockRestore();
+  });
+
+  it('scaffolds .NET 10 C# projects when the detected engine is Godot 4.8', async () => {
+    const version = vi.spyOn(instance, 'detectGodotNetSdkVersion').mockResolvedValue('4.8.0');
+    const destination = join(allowed, 'scaffold48');
+    const result = await client.callTool({ name: 'create_project', arguments: { projectPath: destination, projectName: 'Scaffold', dotnet: true } });
+    expect(result.isError).not.toBe(true);
+    expect(readFileSync(join(destination, 'project.godot'), 'utf8')).toContain('PackedStringArray("4.8", "C#")');
+    const csproj = readFileSync(join(destination, 'Scaffold.csproj'), 'utf8');
+    expect(csproj).toContain('Godot.NET.Sdk/4.8.0');
+    expect(csproj).toContain('<TargetFramework>net10.0</TargetFramework>');
+    expect(csproj).not.toContain('net8.0');
     version.mockRestore();
   });
 

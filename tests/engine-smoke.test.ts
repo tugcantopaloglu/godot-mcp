@@ -31,7 +31,8 @@ describe.skipIf(!process.env.GODOT_SMOKE_PATH)('headless Godot tools', () => {
     const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
     await Promise.all([instance.server.connect(serverTransport), client.connect(clientTransport)]);
     const version = await call('get_godot_version', {});
-    const match = JSON.stringify(version.content).match(/(\d+\.\d+)\.\d+/);
+    // x.0 releases print no patch number, e.g. "4.8.stable.official".
+    const match = JSON.stringify(version.content).match(/"text":"(\d+\.\d+)[.\d]*\.stable/);
     expect(match).not.toBeNull();
     await call('create_project', { projectName: 'EngineSmoke' });
     expect(read('project.godot')).toContain('"' + match![1] + '"');

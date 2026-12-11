@@ -45,6 +45,12 @@ it.skipIf(!process.env.GODOT_SMOKE_PATH)('checks autoload types without starting
       writeFileSync(join(projectPath, 'abstract.gd'), '@abstract\nextends Node\n@abstract func execute() -> void\n');
       const abstract = await call('validate_script', { scriptPath: 'abstract.gd' });
       expect(abstract).toMatchObject({ valid: true, errors: [] });
+      // A broken abstract script must still fail: Godot 4.8 clears is_abstract() when compilation fails.
+      writeFileSync(join(projectPath, 'broken_abstract.gd'),
+        '@abstract\nextends Node\n@abstract func execute() -> void\nfunc broken() -> int:\n\tvar s: String = 5\n\treturn s\n');
+      const brokenAbstract = await call('validate_script', { scriptPath: 'broken_abstract.gd' });
+      expect(brokenAbstract.valid).toBe(false);
+      expect(brokenAbstract.errors).toContainEqual(expect.objectContaining({ file: 'res://broken_abstract.gd', line: 5 }));
     }
     const batch = await call('validate_scripts', { scriptPaths: ['wrong.gd', 'res://depends.gd'] });
     expect(batch).toMatchObject({ fileCount: 2, filesWithErrors: 2, allValid: false });

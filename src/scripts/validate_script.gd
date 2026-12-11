@@ -38,9 +38,15 @@ func _initialize() -> void:
 		if script == null:
 			printerr(marker, " END unloaded")
 			break
-		elif script.can_instantiate():
+		elif script.can_instantiate() or _is_compiled_abstract(script):
 			printerr(marker, " END valid")
 		else:
 			printerr(marker, " END invalid")
 			break
 	quit()
+
+
+# Godot 4.8 reports abstract scripts as not instantiable even when they compile.
+# is_abstract() stays false for a script that failed to compile, and it does not exist before 4.5.
+func _is_compiled_abstract(script: GDScript) -> bool:
+	return script.has_method("is_abstract") and bool(script.call("is_abstract"))

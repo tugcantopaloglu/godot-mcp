@@ -304,14 +304,26 @@ export function collectGdPaths(outputs: string[]): string[] {
   return result;
 }
 
-export const DEFAULT_GODOT_VERSION = '4.7.2';
-export const DEFAULT_GODOT_NET_SDK_VERSION = DEFAULT_GODOT_VERSION;
-export const DEFAULT_DOTNET_TARGET_FRAMEWORK = 'net8.0';
+export const DEFAULT_GODOT_VERSION = '4.8';
 
 export function parseGodotNetSdkVersion(version: string): string | null {
   const match = version.trim().match(/^(\d+\.\d+)(?:\.(\d+))?\b/);
   return match ? `${match[1]}.${match[2] ?? '0'}` : null;
 }
+
+function isGodotAtLeast(version: string, major: number, minor: number): boolean {
+  const [engineMajor, engineMinor] = version.split('.').map(Number);
+  return engineMajor > major || (engineMajor === major && engineMinor >= minor);
+}
+
+/** Godot 4.4 to 4.7 build C# against .NET 8; Godot 4.8 requires .NET 10. */
+export function dotnetTargetFrameworkFor(sdkVersion: string): string {
+  return isGodotAtLeast(sdkVersion, 4, 8) ? 'net10.0' : 'net8.0';
+}
+
+// NuGet publishes Godot.NET.Sdk with a full three-part version, such as 4.8.0.
+export const DEFAULT_GODOT_NET_SDK_VERSION = parseGodotNetSdkVersion(DEFAULT_GODOT_VERSION)!;
+export const DEFAULT_DOTNET_TARGET_FRAMEWORK = dotnetTargetFrameworkFor(DEFAULT_GODOT_NET_SDK_VERSION);
 
 export function toDotnetIdentifier(name: string): string {
   const cleaned = (name || '').replace(/[^A-Za-z0-9_]/g, '_');
@@ -343,13 +355,14 @@ export function generateCsprojContent(
   targetFramework?: string
 ): string {
   const rootNamespace = toDotnetIdentifier(projectName);
-  const [major, minor] = sdkVersion.split('.').map(Number);
-  const androidFramework = targetFramework === undefined && major === 4 && minor >= 5
+  const framework = targetFramework ?? dotnetTargetFrameworkFor(sdkVersion);
+  // Godot 4.5 to 4.7 export Android with .NET 9 while desktop stays on .NET 8. From 4.8, .NET 10 covers both.
+  const androidFramework = targetFramework === undefined && framework === 'net8.0' && isGodotAtLeast(sdkVersion, 4, 5)
     ? '\n    <TargetFramework Condition="\'$(GodotTargetPlatform)\' == \'android\'">net9.0</TargetFramework>'
     : '';
   return `<Project Sdk="Godot.NET.Sdk/${sdkVersion}">
   <PropertyGroup>
-    <TargetFramework>${targetFramework ?? DEFAULT_DOTNET_TARGET_FRAMEWORK}</TargetFramework>${androidFramework}
+    <TargetFramework>${framework}</TargetFramework>${androidFramework}
     <EnableDynamicLoading>true</EnableDynamicLoading>
     <Nullable>enable</Nullable>
     <RootNamespace>${rootNamespace}</RootNamespace>

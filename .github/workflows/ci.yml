@@ -25,15 +25,16 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
-      - name: Install Godot 4.7.2 for engine integration tests
+      - name: Install Godot 4.8 for engine integration tests
         if: matrix.os == 'ubuntu-latest' && matrix.node == 22
         working-directory: ${{ runner.temp }}
         run: |
-          archive=Godot_v4.7.2-stable_linux.x86_64.zip
-          curl --fail --location --retry 3 --output "$archive" "https://github.com/godotengine/godot-builds/releases/download/4.7.2-stable/$archive"
-          echo "cadd3204e728a35d3f13adb7fd0d7902636b79f6b95c40c265eb73b6c35329e4  $archive" | sha256sum --check
+          archive=Godot_v4.8-stable_linux.x86_64.zip
+          curl --fail --location --retry 3 --output "$archive" "https://github.com/godotengine/godot-builds/releases/download/4.8-stable/$archive"
+          # From SHA512-SUMS.txt in the 4.8-stable release.
+          echo "3b56f9fe8f0ea24c9af9ed820d6f7897664aef4aa0fba5fa8cfc2ed6022782bba1a7a1ca69b940e680b0e942b3e154c651db1609c9eb9c96f31f2fad8352193b  $archive" | sha512sum --check
           unzip -q "$archive"
-          engine="$PWD/Godot_v4.7.2-stable_linux.x86_64"
+          engine="$PWD/Godot_v4.8-stable_linux.x86_64"
           chmod +x "$engine"
           "$engine" --version
           echo "GODOT_SMOKE_PATH=$engine" >> "$GITHUB_ENV"

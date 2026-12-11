@@ -8,6 +8,7 @@ import {
   generateCsharpScriptSource,
   DEFAULT_GODOT_NET_SDK_VERSION,
   DEFAULT_DOTNET_TARGET_FRAMEWORK,
+  dotnetTargetFrameworkFor,
 } from '../src/utils.js';
 
 describe('toDotnetIdentifier', () => {
@@ -25,11 +26,11 @@ describe('toDotnetIdentifier', () => {
 
 describe('generateGodotProjectFeatures', () => {
   it('omits the C# feature for a plain project', () => {
-    expect(generateGodotProjectFeatures(false)).toBe('PackedStringArray("4.7")');
+    expect(generateGodotProjectFeatures(false)).toBe('PackedStringArray("4.8")');
   });
   it('adds the C# feature (not DotNet) for a .NET project', () => {
     const f = generateGodotProjectFeatures(true);
-    expect(f).toBe('PackedStringArray("4.7", "C#")');
+    expect(f).toBe('PackedStringArray("4.8", "C#")');
     expect(f).not.toContain('DotNet');
   });
   it('honors an explicit version', () => {
@@ -42,6 +43,7 @@ describe('parseGodotNetSdkVersion', () => {
     ['4.7.2.stable.mono.official.aabbccdd\n', '4.7.2'],
     ['4.4.1.stable.official.aabbccdd', '4.4.1'],
     ['4.4.stable.official.aabbccdd', '4.4.0'],
+    ['4.8.stable.mono.official.6b1d9928d', '4.8.0'],
     ['unknown', null],
   ])('maps engine output %s to its SDK version', (output, expected) => {
     expect(parseGodotNetSdkVersion(output)).toBe(expected);
@@ -51,15 +53,28 @@ describe('parseGodotNetSdkVersion', () => {
 describe('generateCsprojContent', () => {
   const csproj = generateCsprojContent('My Game');
   it('uses the Godot.NET.Sdk with the default version', () => {
+    expect(DEFAULT_GODOT_NET_SDK_VERSION).toBe('4.8.0');
     expect(csproj).toContain(`<Project Sdk="Godot.NET.Sdk/${DEFAULT_GODOT_NET_SDK_VERSION}">`);
   });
   it('targets the default framework and enables dynamic loading', () => {
+    expect(DEFAULT_DOTNET_TARGET_FRAMEWORK).toBe('net10.0');
     expect(csproj).toContain(`<TargetFramework>${DEFAULT_DOTNET_TARGET_FRAMEWORK}</TargetFramework>`);
     expect(csproj).toContain('<EnableDynamicLoading>true</EnableDynamicLoading>');
   });
-  it('uses the Android target framework for newer engines', () => {
-    expect(csproj).toContain(`Condition="'$(GodotTargetPlatform)' == 'android'">net9.0</TargetFramework>`);
-    expect(generateCsprojContent('Game', '4.4.1')).not.toContain('GodotTargetPlatform');
+  it.each([
+    ['4.4.1', 'net8.0', false],
+    ['4.5.0', 'net8.0', true],
+    ['4.7.2', 'net8.0', true],
+    ['4.8.0', 'net10.0', false],
+    ['4.9.0', 'net10.0', false],
+    ['5.0.0', 'net10.0', false],
+  ])('picks the .NET framework the engine %s requires', (sdk, framework, android) => {
+    const c = generateCsprojContent('Game', sdk);
+    expect(dotnetTargetFrameworkFor(sdk)).toBe(framework);
+    expect(c).toContain(`<TargetFramework>${framework}</TargetFramework>`);
+    const androidOverride = `<TargetFramework Condition="'$(GodotTargetPlatform)' == 'android'">net9.0</TargetFramework>`;
+    if (android) expect(c).toContain(androidOverride);
+    else expect(c).not.toContain('GodotTargetPlatform');
   });
   it('sanitizes the root namespace', () => {
     expect(csproj).toContain('<RootNamespace>My_Game</RootNamespace>');

@@ -43,7 +43,7 @@ describe('Godot project configuration over MCP', () => {
   }
 
   it.each([
-    [undefined, '4.7.2'],
+    [undefined, '4.8'],
     ['4.4.1-stable', '4.4.1'],
     ['4.5', '4.5'],
   ])('generates matching export assets for version %s', async (godotVersion, version) => {
@@ -62,6 +62,25 @@ describe('Godot project configuration over MCP', () => {
     expect(dockerfile).toContain('godot-builds/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_export_templates.tpz');
     expect(dockerfile).toContain('export_templates/$(cat templates/version.txt)');
     expect(dockerfile).toContain('"--export-release", "Desktop Linux", "build/game"');
+  });
+
+  it('merges keys into input actions that Godot 4.8 saved with one Object property per line', async () => {
+    // Godot 4.8 writes a newline between Object properties and a space after each colon.
+    const jump = 'jump={\n"deadzone": 0.2,\n"events": [Object(InputEventKey,\n"resource_local_to_scene": false,\n' +
+      '"resource_name": "",\n"device": 16,\n"physical_keycode": 32,\n"script": null\n), Object(InputEventJoypadButton,\n' +
+      '"device": 0,\n"button_index": 0,\n"script": null\n)]\n}\n';
+    const config = 'config_version=5\n\n[input]\n\n' + jump + '\n[rendering]\n\nx=1\n';
+    const projectPath = project(config);
+    const file = () => readFileSync(join(projectPath, 'project.godot'), 'utf8');
+    await call('manage_input_map', projectPath, { action: 'add', actionName: 'jump', key: 'SPACE' });
+    expect(file()).toBe(config);
+    await call('manage_input_map', projectPath, { action: 'add', actionName: 'jump', key: 'E' });
+    expect(file()).toBe(config.replace('"script": null\n)]', '"script": null\n), Object(InputEventKey,"device":-1,"physical_keycode":69)]'));
+    const listed = JSON.parse(await call('manage_input_map', projectPath, { action: 'list' }));
+    expect(Object.keys(listed)).toEqual(['jump']);
+    expect(listed.jump).toContain('Object(InputEventJoypadButton,\n"device": 0');
+    await call('manage_input_map', projectPath, { action: 'remove', actionName: 'jump' });
+    expect(file()).toBe('config_version=5\n\n[input]\n\n\n[rendering]\n\nx=1\n');
   });
 
   it('reads complete Variant values and changes only the requested value', async () => {
