@@ -2,8 +2,8 @@ import { expect, it } from 'vitest';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Client } from '@modelcontextprotocol/client';
+import { InMemoryTransport } from '@modelcontextprotocol/client';
 import { GodotServer } from '../src/index.js';
 
 it.skipIf(!process.env.GODOT_SMOKE_PATH)('imports, verifies and preserves project UIDs across successive updates', async () => {

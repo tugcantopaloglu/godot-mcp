@@ -1912,9 +1912,9 @@ describe('executeOperation parameter conversion', () => {
 // 10. Switch statement dispatch
 // ---------------------------------------------------------------------------
 describe('Tool dispatch switch statement', () => {
-  it('has a default case that throws McpError', () => {
-    expect(sourceCode).toContain("throw new McpError(");
-    expect(sourceCode).toContain("ErrorCode.MethodNotFound");
+  it('has a default case that throws ProtocolError', () => {
+    expect(sourceCode).toContain("throw new ProtocolError(");
+    expect(sourceCode).toContain("ProtocolErrorCode.MethodNotFound");
     expect(sourceCode).toContain("Unknown tool:");
   });
 

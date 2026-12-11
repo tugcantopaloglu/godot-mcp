@@ -18,20 +18,8 @@ import { setTimeout as delay } from 'timers/promises';
 import { promisify } from 'util';
 import { createConnection, createServer, Socket } from 'net';
 
-import { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import {
-  CallToolRequestSchema,
-  CompleteRequestSchema,
-  ErrorCode,
-  GetPromptRequestSchema,
-  ListPromptsRequestSchema,
-  ListResourcesRequestSchema,
-  ListResourceTemplatesRequestSchema,
-  ListToolsRequestSchema,
-  McpError,
-  ReadResourceRequestSchema,
-} from '@modelcontextprotocol/sdk/types.js';
+import { ProtocolError, ProtocolErrorCode, Server, type ListToolsResult } from '@modelcontextprotocol/server';
+import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { isPathWithinAllowedRoots, isPathWithinRoot, resolveProjectFile, validateToolPaths } from './security.js';
 import { appendBoundedLines, readLogPage } from './logs.js';
 import { addInputEvent, configSections, exportPresets, reindexPresets, writeConfigFile } from './project-config.js';
@@ -3749,35 +3737,35 @@ export class GodotServer {
     const tools = annotateTools(definitions.tools);
     this.catalog = new ToolCatalog(tools);
 
-    this.server.setRequestHandler(ListToolsRequestSchema, async () => ({
-      tools: this.toolMode === 'compact' ? COMPACT_TOOLS : tools,
+    this.server.setRequestHandler('tools/list', async () => ({
+      tools: (this.toolMode === 'compact' ? COMPACT_TOOLS : tools) as ListToolsResult['tools'],
     }));
 
     // Resources and prompts: context and workflows the user picks by name in the client.
     const engine = async () => {
       if (!this.godotPath) await this.detectGodotPath();
-      if (!this.godotPath) throw new McpError(ErrorCode.InternalError, 'Could not find a valid Godot executable path.');
+      if (!this.godotPath) throw new ProtocolError(ProtocolErrorCode.InternalError, 'Could not find a valid Godot executable path.');
       return this.engineExecutable();
     };
-    this.server.setRequestHandler(ListResourcesRequestSchema, async () => ({ resources: listResources() }));
-    this.server.setRequestHandler(ListResourceTemplatesRequestSchema, async () => ({ resourceTemplates: listResourceTemplates() }));
-    this.server.setRequestHandler(ReadResourceRequestSchema, async request => readResource(request.params.uri, this.toolMode, engine));
-    this.server.setRequestHandler(ListPromptsRequestSchema, async () => ({ prompts: listPrompts() }));
-    this.server.setRequestHandler(GetPromptRequestSchema, async request => {
+    this.server.setRequestHandler('resources/list', async () => ({ resources: listResources() }));
+    this.server.setRequestHandler('resources/templates/list', async () => ({ resourceTemplates: listResourceTemplates() }));
+    this.server.setRequestHandler('resources/read', async request => readResource(request.params.uri, this.toolMode, engine));
+    this.server.setRequestHandler('prompts/list', async () => ({ prompts: listPrompts() }));
+    this.server.setRequestHandler('prompts/get', async request => {
       try {
         return getPrompt(request.params.name, request.params.arguments, this.toolMode);
       } catch (error: unknown) {
-        throw new McpError(ErrorCode.InvalidParams, error instanceof Error ? error.message : String(error));
+        throw new ProtocolError(ProtocolErrorCode.InvalidParams, error instanceof Error ? error.message : String(error));
       }
     });
-    this.server.setRequestHandler(CompleteRequestSchema, async request => {
+    this.server.setRequestHandler('completion/complete', async request => {
       const { ref, argument } = request.params;
       if (ref.type === 'ref/resource') return completeResourceArgument(ref.uri, argument.name, argument.value, engine);
       return { completion: { values: [], hasMore: false } };
     });
 
     // Handle tool calls. The two compact tools and the operation names are accepted in both modes.
-    this.server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    this.server.setRequestHandler('tools/call', async (request) => {
       const { name, arguments: toolArgs } = request.params;
       if (name === CATALOG_TOOL) {
         const { text, isError } = this.catalog.describe(toolArgs);
@@ -4173,8 +4161,8 @@ export class GodotServer {
       case 'manage_docker_export':
         return await this.handleManageDockerExport(toolArgs);
       default:
-        throw new McpError(
-          ErrorCode.MethodNotFound,
+        throw new ProtocolError(
+          ProtocolErrorCode.MethodNotFound,
           `Unknown tool: ${name}`
         );
     }

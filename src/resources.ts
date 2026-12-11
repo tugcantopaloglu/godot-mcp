@@ -1,4 +1,4 @@
-import { McpError } from '@modelcontextprotocol/sdk/types.js';
+import { ResourceNotFoundError } from '@modelcontextprotocol/server';
 import { godotClassNames, godotClassReference } from './godot-api.js';
 import { serverInstructions } from './server-instructions.js';
 import type { ToolMode } from './tool-catalog.js';
@@ -13,7 +13,6 @@ import type { ToolMode } from './tool-catalog.js';
 export const GUIDE_URI = 'godot://guide/workflow';
 export const API_TEMPLATE = 'godot://api/{className}';
 const API_URI = /^godot:\/\/api\/([A-Za-z_][A-Za-z0-9_]{0,127})$/;
-const RESOURCE_NOT_FOUND = -32002;
 
 export function listResources() {
   return [{
@@ -45,11 +44,11 @@ export async function readResource(uri: string, mode: ToolMode, executable: () =
     try {
       reference = await godotClassReference(await executable(), api[1]);
     } catch (error: unknown) {
-      throw new McpError(RESOURCE_NOT_FOUND, error instanceof Error ? error.message : String(error), { uri });
+      throw new ResourceNotFoundError(uri, error instanceof Error ? error.message : String(error));
     }
     return { contents: [{ uri: `godot://api/${reference.name}`, mimeType: 'text/markdown', text: reference.markdown }] };
   }
-  throw new McpError(RESOURCE_NOT_FOUND, `Unknown resource: ${uri}. Read ${GUIDE_URI} or godot://api/<ClassName>.`, { uri });
+  throw new ResourceNotFoundError(uri, `Unknown resource: ${uri}. Read ${GUIDE_URI} or godot://api/<ClassName>.`);
 }
 
 /** Completions for the className in godot://api/{className}. */

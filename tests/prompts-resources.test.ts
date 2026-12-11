@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Client } from '@modelcontextprotocol/client';
+import { InMemoryTransport } from '@modelcontextprotocol/client';
 import { GodotServer } from '../src/index.js';
 import { promptToolNames } from '../src/prompts.js';
 import { serverInstructions } from '../src/server-instructions.js';
@@ -100,8 +100,10 @@ describe('prompts and resources', () => {
   it('offers the class reference template and rejects unknown resources', async () => {
     const { resourceTemplates } = await full.client.listResourceTemplates();
     expect(resourceTemplates).toEqual([expect.objectContaining({ uriTemplate: 'godot://api/{className}', mimeType: 'text/markdown' })]);
-    await expect(full.client.readResource({ uri: 'godot://api/Node.add_child' })).rejects.toMatchObject({ code: -32002 });
-    await expect(full.client.readResource({ uri: 'file:///etc/passwd' })).rejects.toMatchObject({ code: -32002 });
+    // The 2026-07-28 spec answers a missing resource with Invalid Params (-32602), not -32002.
+    await expect(full.client.readResource({ uri: 'godot://api/Node.add_child' })).rejects.toMatchObject({ code: -32602 });
+    await expect(full.client.readResource({ uri: 'file:///etc/passwd' }))
+      .rejects.toMatchObject({ code: -32602, message: expect.stringContaining('Unknown resource: file:///etc/passwd') });
   });
 
   it('completes nothing outside the class reference template', async () => {

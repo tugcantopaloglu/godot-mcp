@@ -531,7 +531,7 @@ For local exports, install the export templates matching your engine in Godot's
 
 - [Godot Engine](https://godotengine.org/download) 4.4 or later. The current integration target is Godot 4.8 stable.
 - (Optional) [.NET SDK](https://dotnet.microsoft.com/download) 10.0+ for Godot 4.8 (8.0+ for Godot 4.4 to 4.7) and the Godot .NET (C#) build, only if you use `create_project`'s `dotnet: true` flag, `create_csharp_script` or `dotnet_build`
-- [Node.js](https://nodejs.org/) >= 18.0.0
+- [Node.js](https://nodejs.org/) >= 20.0.0
 - An AI assistant that supports MCP (Claude Code, Cline, Cursor, etc.)
 
 ## Installation
