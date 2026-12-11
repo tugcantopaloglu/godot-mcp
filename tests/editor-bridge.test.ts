@@ -107,6 +107,34 @@ describe('talking to the bridge', () => {
       server.close();
     }
   });
+
+  it('reads a large answer sent in small pieces, and refuses one past 32 MiB', async () => {
+    const dir = project();
+    const tree = 'Node😀'.repeat(300_000);
+    const server = createServer(socket => {
+      socket.on('error', () => {}); // The client hangs up once the answer passes the limit.
+      socket.once('data', chunk => {
+        const request = JSON.parse(chunk.toString().trimEnd());
+        if (request.params.huge) {
+          const piece = Buffer.alloc(1 << 20, 'x');
+          for (let i = 0; i < 33; i++) socket.write(piece);
+          socket.end();
+          return;
+        }
+        const bytes = Buffer.from(`${JSON.stringify({ id: request.id, ok: true, result: { tree } })}\n`);
+        for (let at = 0; at < bytes.length; at += 999) socket.write(bytes.subarray(at, at + 999));
+        socket.end();
+      });
+    });
+    await new Promise<void>(resolveListen => server.listen(0, '127.0.0.1', resolveListen));
+    try {
+      bridgeFile(dir, (server.address() as { port: number }).port);
+      expect(await sendEditorCommand(dir, 'get_state', {})).toEqual({ tree });
+      await expect(sendEditorCommand(dir, 'get_state', { huge: true })).rejects.toThrow('exceeds 32 MiB');
+    } finally {
+      server.close();
+    }
+  }, 60_000);
 });
 
 describe('editor tools over MCP', () => {

@@ -203,6 +203,12 @@ function replaceProjectConfig(file: string, content: string, previous: string): 
   }
 }
 
+/** Size and modification time of an executable, or '' for a command name looked up on PATH. */
+function executableStamp(path: string): string {
+  const stat = statSync(path, { throwIfNoEntry: false });
+  return stat ? `${stat.size}:${stat.mtimeMs}` : '';
+}
+
 /**
  * Main server class for the Godot MCP server
  */
@@ -220,6 +226,8 @@ export class GodotServer {
   private interactionScriptPath: string;
   private validateScriptPath: string;
   private validatedPaths: Map<string, boolean> = new Map();
+  /** `godot --version` output, kept while the executable's size and modification time are unchanged. */
+  private versionCache: { path: string; stamp: string; version: string } | null = null;
   private uidUpdates = new Map<string, Promise<string>>();
   private strictPathValidation: boolean = false;
   private readonly debugMode: boolean;
@@ -346,7 +354,9 @@ export class GodotServer {
 
       // Try to execute Godot with --version flag
       // Using execFileAsync with argument array to prevent command injection
-      await execFileAsync(path, ['--version']);
+      const stamp = executableStamp(path);
+      const { stdout } = await execFileAsync(path, ['--version'], { windowsHide: true });
+      this.versionCache = { path, stamp, version: stdout.trim() };
 
       this.logDebug(`Valid Godot path: ${path}`);
       this.validatedPaths.set(path, true);
@@ -356,6 +366,23 @@ export class GodotServer {
       this.validatedPaths.set(path, false);
       return false;
     }
+  }
+
+  /**
+   * The `godot --version` output of the configured executable. Starting Godot just to print its
+   * version takes tens of milliseconds, so the answer is reused until the executable changes.
+   */
+  private async engineVersion(): Promise<string> {
+    if (!this.godotPath) await this.detectGodotPath();
+    const path = this.godotPath;
+    if (!path) throw new Error('Could not find a valid Godot executable path');
+    const stamp = executableStamp(path);
+    const cached = this.versionCache;
+    if (cached && cached.path === path && cached.stamp === stamp) return cached.version;
+    const { stdout } = await execFileAsync(path, ['--version'], { windowsHide: true, timeout: 10_000 });
+    const version = stdout.trim();
+    this.versionCache = { path, stamp, version };
+    return version;
   }
 
   /**
@@ -552,8 +579,9 @@ export class GodotServer {
   private async connectToGame(run: GodotProcess, timeoutMs?: number): Promise<boolean> {
     const { signal } = run.connectionAbort;
     const deadline = performance.now() + (timeoutMs ?? 7000);
-    if (timeoutMs === undefined) await delay(2000, undefined, { signal, ref: false });
-    const retryDelay = 500;
+    // A refused local connection fails within milliseconds, so trying often costs little and
+    // game tools work as soon as the game listens.
+    const retryDelay = 100;
 
     for (let attempt = 1; performance.now() < deadline; attempt++) {
       if (this.activeProcess !== run || signal.aborted) {
@@ -579,12 +607,13 @@ export class GodotServer {
             socket.setEncoding('utf8');
             socket.on('data', (data: string) => {
               if (this.gameConnection.socket !== socket) return;
-              this.gameConnection.responseBuffer += data;
-              // Process complete lines
-              while (this.gameConnection.responseBuffer.includes('\n')) {
-                const newlinePos = this.gameConnection.responseBuffer.indexOf('\n');
-                const line = this.gameConnection.responseBuffer.substring(0, newlinePos).trim();
-                this.gameConnection.responseBuffer = this.gameConnection.responseBuffer.substring(newlinePos + 1);
+              // Search only the new chunk for line ends: rescanning the whole buffer made a
+              // multi-megabyte response, such as a screenshot, cost quadratic time.
+              let start = 0;
+              for (let end = data.indexOf('\n'); end >= 0; end = data.indexOf('\n', start)) {
+                const line = (this.gameConnection.responseBuffer + data.slice(start, end)).trim();
+                this.gameConnection.responseBuffer = '';
+                start = end + 1;
                 if (line.length > 0) {
                   try {
                     const parsed = JSON.parse(line);
@@ -594,6 +623,7 @@ export class GodotServer {
                   }
                 }
               }
+              this.gameConnection.responseBuffer += data.slice(start);
             });
 
             socket.on('close', () => {
@@ -4482,12 +4512,12 @@ export class GodotServer {
       }
 
       this.logDebug('Getting Godot version');
-      const { stdout } = await execFileAsync(this.godotPath!, ['--version']);
+      const version = await this.engineVersion();
       return {
         content: [
           {
             type: 'text',
-            text: stdout.trim(),
+            text: version,
           },
         ],
       };
@@ -4646,9 +4676,7 @@ export class GodotServer {
   
       this.logDebug(`Getting project info for: ${args.projectPath}`);
   
-      // Get Godot version
-      const execOptions = { timeout: 10000 }; // 10 second timeout
-      const { stdout } = await execFileAsync(this.godotPath!, ['--version'], execOptions);
+      const godotVersion = await this.engineVersion();
   
       // Get project structure using the recursive method
       const projectStructure = await this.getProjectStructureAsync(args.projectPath);
@@ -4674,7 +4702,7 @@ export class GodotServer {
             text: JSON.stringify({
               name: projectName,
               path: args.projectPath,
-              godotVersion: stdout.trim(),
+              godotVersion,
               isDotnet: this.isDotnetProject(args.projectPath),
               structure: projectStructure,
             }),
@@ -5067,8 +5095,7 @@ export class GodotServer {
       }
 
       // Get Godot version to check if UIDs are supported
-      const { stdout: versionOutput } = await execFileAsync(this.godotPath!, ['--version']);
-      const version = versionOutput.trim();
+      const version = await this.engineVersion();
 
       if (!isGodot44OrLater(version)) {
         return createErrorResponse(
@@ -6080,8 +6107,7 @@ export class GodotServer {
     try {
       if (!this.godotPath) await this.detectGodotPath();
       if (!this.godotPath) return null;
-      const { stdout } = await execFileAsync(this.godotPath, ['--version'], { timeout: 10000 });
-      return parseGodotNetSdkVersion(stdout);
+      return parseGodotNetSdkVersion(await this.engineVersion());
     } catch {
       return null;
     }
@@ -7830,8 +7856,7 @@ CMD ["godot", "--headless", "--export-release", ${JSON.stringify(exportPreset)},
       }
 
       // Get Godot version to check if UIDs are supported
-      const { stdout: versionOutput } = await execFileAsync(this.godotPath!, ['--version']);
-      const version = versionOutput.trim();
+      const version = await this.engineVersion();
 
       if (!isGodot44OrLater(version)) {
         return createErrorResponse(

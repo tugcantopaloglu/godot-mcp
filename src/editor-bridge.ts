@@ -120,7 +120,10 @@ export function sendEditorCommand(projectPath: string, command: string, params: 
   const id = ++nextRequestId;
   return new Promise((resolveCommand, reject) => {
     const socket = createConnection(bridge.port, '127.0.0.1');
-    let received = Buffer.alloc(0);
+    // Chunks are kept apart and joined once the line is complete: joining on every chunk
+    // copied the whole answer each time, which took seconds for answers of several MiB.
+    const received: Buffer[] = [];
+    let size = 0;
     const finish = (error: Error | null, result?: unknown) => {
       clearTimeout(timer);
       socket.destroy();
@@ -129,14 +132,16 @@ export function sendEditorCommand(projectPath: string, command: string, params: 
     };
     const timer = setTimeout(() => finish(new Error(`The editor did not answer ${command} within ${timeoutMs / 1000} s.`)), timeoutMs);
     socket.once('connect', () => socket.write(`${JSON.stringify({ id, token: bridge.token, command, params })}\n`));
-    socket.on('data', chunk => {
-      received = Buffer.concat([received, chunk]);
-      if (received.length > MAX_RESPONSE_BYTES) return finish(new Error('The editor response exceeds 32 MiB.'));
-      const newline = received.indexOf(10);
+    socket.on('data', (chunk: Buffer) => {
+      const newline = chunk.indexOf(10);
+      const line = newline < 0 ? chunk : chunk.subarray(0, newline);
+      received.push(line);
+      size += line.length;
+      if (size > MAX_RESPONSE_BYTES) return finish(new Error('The editor response exceeds 32 MiB.'));
       if (newline < 0) return;
       let response: { id?: number; ok?: boolean; result?: unknown; error?: string };
       try {
-        response = JSON.parse(received.subarray(0, newline).toString('utf8'));
+        response = JSON.parse(Buffer.concat(received, size).toString('utf8'));
       } catch {
         return finish(new Error('The editor sent a response that is not JSON.'));
       }

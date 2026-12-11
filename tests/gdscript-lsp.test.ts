@@ -92,6 +92,27 @@ describe('text positions', () => {
   });
 });
 
+describe('language server message framing', () => {
+  const frame = (id: number, result: unknown) => {
+    const body = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    return Buffer.concat([Buffer.from(`Content-Length: ${body.length}\r\n\r\n`), body]);
+  };
+
+  it('reads messages split anywhere, including inside headers and characters, and several per chunk', async () => {
+    const session: any = new (GdscriptLspSession as any)(root);
+    try {
+      const answers = [session.request('a', {}), session.request('b', {}), session.request('c', {}), session.request('d', {})];
+      const large = 'x\u{1F600}'.repeat(100_000);
+      const split = Buffer.concat([frame(1, large), frame(2, 'small')]);
+      for (let at = 0; at < split.length; at += 999) session.receive(split.subarray(at, at + 999));
+      session.receive(Buffer.concat([frame(3, [1, 2]), frame(4, { done: true })]));
+      expect(await Promise.all(answers)).toEqual([large, 'small', [1, 2], { done: true }]);
+    } finally {
+      await session.close();
+    }
+  });
+});
+
 describe('argument checks before Godot starts', () => {
   const pool = new GdscriptLspPool();
   const dir = project();

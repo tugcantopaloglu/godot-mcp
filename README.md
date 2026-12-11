@@ -31,6 +31,11 @@ The original godot-mcp provided 20 tools for basic project management and scene 
 - MCP prompts for common workflows (`implement_feature`, `fix_errors`, `review_scene`, `rename_symbol`, `check_motion`) and resources for the workflow guide and engine class references (`godot://api/{className}`, with class name completion). See [Prompts and Resources](#prompts-and-resources).
 - `manage_ci_pipeline` downloads the official Godot build and export templates, checked against the release's SHA-512 sums, instead of the `barichello/godot-ci` image, so a new Godot release works the day it ships. It exports each preset with the file name its platform needs, and Android presets now export: the workflow installs JDK 17 and the Android SDK packages their Godot release requires, then signs with a keystore from repository secrets or a throwaway debug key. C# projects use the .NET build and SDK. See [Exporting in GitHub Actions](#exporting-in-github-actions).
 - The server sends instructions with the initialize result: check APIs with `lookup_godot_api`, edit scenes with the scene tools, validate after writing scripts, and run the game before using `game_*` tools. Clients that defer tool definitions show these before any schema.
+- `manage_plugins` now enables and disables plugins. It wrote `<name>/enabled=true` lines, which Godot 4 ignores; it now edits the `[editor_plugins] enabled` list that Godot reads, removes lines an older version wrote, and `list` reports the enabled plugins and the addons that have a `plugin.cfg`.
+- Faster responses. `search_project_text` reads several files at once and skips files without a match, about 3 times faster on a 200-file project. The Godot version is read once per executable instead of starting Godot for every `get_godot_version`, `get_project_info`, UID or C# call (about 40 ms each). `run_project` connects to the game as soon as it listens instead of waiting 2 seconds first. Large answers from the running game, the editor bridge and the language server are read in linear time: a 16 MB editor answer took over half a second to receive and now takes a few milliseconds.
+- Closing the GDScript language server waits for its headless editor to exit, so the project folder can be moved or deleted straight after, and a restart for a new `class_name` never runs two editors on one project.
+- `lookup_godot_api` builds its API reference with Godot's settings and cache folders in a temporary directory. Building it rewrites the editor's documentation cache, so a Godot editor or headless run reading that file at the same moment could fail to start.
+- Built on the MCP TypeScript SDK v2, which needs Node.js 20 or later. A missing resource now answers with error code -32602, as the current MCP spec requires, instead of -32002.
 
 ### New in 3.4
 
@@ -623,7 +628,7 @@ Create `.cursor/mcp.json` in your project:
 ## Reducing Context Use
 
 By default the server lists every operation as its own tool. That is the most direct
-setup, but the definitions alone take about 90 KB (roughly 23,000 tokens) of a client's
+setup, but the definitions alone take about 100 KB (roughly 25,000 tokens) of a client's
 context, and some clients refuse tool lists that long.
 
 ### Compact tool mode

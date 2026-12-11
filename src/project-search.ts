@@ -10,6 +10,9 @@ export const SOURCE_EXTENSIONS = [
 const IGNORED_DIRECTORIES = new Set(['node_modules', 'bin', 'obj', 'build', 'dist']);
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 const PREVIEW_LENGTH = 320;
+/** Files read ahead of the one being searched. */
+const READ_AHEAD = 16;
+const LARGE = Symbol('large');
 
 function isIgnoredDirectory(name: string) {
   return name.startsWith('.') || IGNORED_DIRECTORIES.has(name.toLowerCase());
@@ -52,45 +55,70 @@ export async function searchProjectText(args: Record<string, unknown>) {
   const decoder = new TextDecoder('utf-8', { fatal: true });
   const matches: { path: string; line: number; column: number; text: string }[] = [];
   let skippedLargeFiles = 0;
-  async function scan(directory: string): Promise<boolean> {
-    const entries = await readdir(directory, { withFileTypes: true });
-    entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
-    for (const entry of entries) {
-      if (entry.name.startsWith('.')) continue;
-      const fullPath = join(directory, entry.name);
-      if (entry.isDirectory()) {
-        if (!isIgnoredDirectory(entry.name) && await scan(fullPath)) return true;
-        continue;
-      }
-      if (!entry.isFile() || !extensions.has(extname(entry.name).toLowerCase())) continue;
-      const stat = await lstat(fullPath);
-      if (!stat.isFile()) continue;
-      if (stat.size > MAX_FILE_BYTES) {
-        skippedLargeFiles++;
-        continue;
-      }
-      const data = await readFile(fullPath);
-      if (data.includes(0)) continue;
-      let content: string;
-      try {
-        content = decoder.decode(data);
-      } catch {
-        continue;
-      }
-      const lines = content.split(/\r\n?|\n/);
-      for (let index = 0; index < lines.length; index++) {
-        const line = lines[index];
-        const offset = line.search(pattern);
-        if (offset < 0) continue;
-        if (matches.length === maxResults) return true;
-        const left = Math.max(0, offset - 40);
-        const right = left + PREVIEW_LENGTH;
-        const text = (left ? '…' : '') + line.slice(left, right) + (right < line.length ? '…' : '');
-        matches.push({ path: relative(root, fullPath).split(sep).join('/'), line: index + 1, column: offset + 1, text });
-      }
+
+  // Files are read several at a time but searched in folder order, so results and the
+  // point where maxResults stops the search are the same as reading them one by one.
+  const files = walk(start, extensions);
+  const window: Promise<{ path: string; file: TextFile | { error: unknown } }>[] = [];
+  let listed = false;
+  let truncated = false;
+  while (!truncated) {
+    while (!listed && window.length < READ_AHEAD) {
+      const next = await files.next();
+      if (next.done) listed = true;
+      else window.push(loadText(next.value, decoder).then(file => ({ path: next.value, file }), error => ({ path: next.value, file: { error } })));
     }
-    return false;
+    const head = window.shift();
+    if (!head) break;
+    const { path, file } = await head;
+    if (file !== null && typeof file === 'object') throw file.error;
+    if (file === LARGE) skippedLargeFiles++;
+    if (typeof file !== 'string' || !pattern.test(file)) continue;
+    const lines = file.split(/\r\n?|\n/);
+    for (let index = 0; index < lines.length; index++) {
+      const line = lines[index];
+      const offset = line.search(pattern);
+      if (offset < 0) continue;
+      if (matches.length === maxResults) {
+        truncated = true;
+        break;
+      }
+      const left = Math.max(0, offset - 40);
+      const right = left + PREVIEW_LENGTH;
+      const text = (left ? '…' : '') + line.slice(left, right) + (right < line.length ? '…' : '');
+      matches.push({ path: relative(root, path).split(sep).join('/'), line: index + 1, column: offset + 1, text });
+    }
   }
-  const truncated = await scan(start);
   return { matches, truncated, skippedLargeFiles };
+}
+
+/** Text of a file, LARGE past MAX_FILE_BYTES, or null if it is not a regular UTF-8 text file. */
+type TextFile = string | typeof LARGE | null;
+
+async function loadText(path: string, decoder: TextDecoder): Promise<TextFile> {
+  const stat = await lstat(path);
+  if (!stat.isFile()) return null;
+  if (stat.size > MAX_FILE_BYTES) return LARGE;
+  const data = await readFile(path);
+  if (data.includes(0)) return null;
+  try {
+    return decoder.decode(data);
+  } catch {
+    return null;
+  }
+}
+
+/** Searchable files under a folder, depth first in name order. */
+async function* walk(directory: string, extensions: Set<string>): AsyncGenerator<string> {
+  const entries = await readdir(directory, { withFileTypes: true });
+  entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  for (const entry of entries) {
+    if (entry.name.startsWith('.')) continue;
+    const fullPath = join(directory, entry.name);
+    if (entry.isDirectory()) {
+      if (!isIgnoredDirectory(entry.name)) yield* walk(fullPath, extensions);
+    } else if (entry.isFile() && extensions.has(extname(entry.name).toLowerCase())) {
+      yield fullPath;
+    }
+  }
 }

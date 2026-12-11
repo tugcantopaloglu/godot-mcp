@@ -76,6 +76,25 @@ describe('search_project_text', () => {
     expect(limited.matches).toEqual([exact.matches[0]]);
   });
 
+  it('returns matches in folder order across many files and stops at maxResults', async () => {
+    const many = join(project, 'many');
+    await mkdir(join(many, 'f050_dir'), { recursive: true });
+    const expected: string[] = [];
+    for (let i = 0; i < 120; i++) {
+      const name = `f${String(i).padStart(3, '0')}.gd`;
+      await writeFile(join(many, name), i % 7 ? 'needle\n' : 'hay\n');
+      if (i % 7) expected.push(`many/${name}`);
+      if (i === 50) expected.push('many/f050_dir/inner.gd');
+    }
+    await writeFile(join(many, 'f050_dir', 'inner.gd'), 'needle\n');
+    const all = await search({ query: 'needle', subdirectory: 'many', maxResults: 200 });
+    expect(all.matches.map((m: { path: string }) => m.path)).toEqual(expected);
+    expect(all.truncated).toBe(false);
+    const limited = await search({ query: 'needle', subdirectory: 'many', maxResults: 60 });
+    expect(limited.matches.map((m: { path: string }) => m.path)).toEqual(expected.slice(0, 60));
+    expect(limited.truncated).toBe(true);
+  });
+
   it('keeps the match in a bounded excerpt from a long line', async () => {
     const { matches } = await search({ query: 'hiddenText' });
     expect(matches[0].column).toBe(601);

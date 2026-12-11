@@ -181,6 +181,11 @@ export class GdscriptLspSession {
   private child?: ChildProcess;
   private socket?: Socket;
   private buffer = Buffer.alloc(0);
+  /** Chunks of a message body still arriving, joined to the buffer once it is complete. */
+  private unjoined: Buffer[] = [];
+  private unjoinedBytes = 0;
+  /** Buffer length the message being received needs, once its header has arrived. */
+  private needed = 0;
   private nextId = 0;
   private pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void; timer: NodeJS.Timeout }>();
   private files = new Map<string, FileState>();
@@ -255,7 +260,14 @@ export class GdscriptLspSession {
   }
 
   private receive(chunk: Buffer): void {
-    this.buffer = Buffer.concat([this.buffer, chunk]);
+    // Joining on every chunk copied a large answer once per chunk.
+    this.unjoined.push(chunk);
+    this.unjoinedBytes += chunk.length;
+    if (this.buffer.length + this.unjoinedBytes < this.needed) return;
+    this.buffer = Buffer.concat([this.buffer, ...this.unjoined]);
+    this.unjoined = [];
+    this.unjoinedBytes = 0;
+    this.needed = 0;
     for (;;) {
       const end = this.buffer.indexOf('\r\n\r\n');
       if (end < 0) return;
@@ -264,7 +276,10 @@ export class GdscriptLspSession {
         void this.close();
         return;
       }
-      if (this.buffer.length < end + 4 + length) return;
+      if (this.buffer.length < end + 4 + length) {
+        this.needed = end + 4 + length;
+        return;
+      }
       const body = this.buffer.subarray(end + 4, end + 4 + length).toString('utf8');
       this.buffer = this.buffer.subarray(end + 4 + length);
       let message: { id?: number; method?: string; result?: unknown; error?: { message: string } };
