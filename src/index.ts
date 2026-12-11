@@ -38,6 +38,7 @@ const EDITOR_ACTIONS = ['apply', 'undo', 'redo', 'open_scene', 'save_scene', 'se
 const MAX_EDITOR_OPERATIONS = 100;
 import { frameImage, MAX_MOVIE_FPS, MAX_MOVIE_FRAMES, MAX_RETURNED_FRAMES, planMovie, prepareMovieOutput, readMovieResult, runMovie } from './movie-capture.js';
 import { MAX_BATCH_OPERATIONS, BATCH_TOOLS, planBatch, readBatchResults } from './scene-batch.js';
+import { ANDROID_SECRETS, WORKFLOW_PATH, buildWorkflow, planCiPipeline } from './ci-pipeline.js';
 import { tmpdir } from 'os';
 import { CALL_TOOL, CATALOG_TOOL, COMPACT_TOOLS, ToolCatalog, parseToolMode, type ToolMode } from './tool-catalog.js';
 import { annotateTools } from './tool-annotations.js';
@@ -3705,13 +3706,13 @@ export class GodotServer {
         },
         {
           name: 'manage_ci_pipeline',
-          description: 'Create/read GitHub Actions workflow for automated Godot exports',
+          description: 'Create/read a GitHub Actions workflow that exports with official Godot builds',
           inputSchema: {
             type: 'object',
             properties: {
               projectPath: { type: 'string', description: 'Absolute path to Godot project' },
               action: { type: 'string', description: 'Action: create or read' },
-              platforms: { type: 'array', description: 'Export preset names from export_presets.cfg (default: Linux)', items: { type: 'string' } },
+              platforms: { type: 'array', description: 'Export preset names from export_presets.cfg (default: all)', items: { type: 'string' } },
               godotVersion: { type: 'string', default: DEFAULT_GODOT_VERSION, description: 'Godot version or stable release tag' },
             },
             required: ['projectPath', 'action'],
@@ -7715,38 +7716,23 @@ export class GodotServer {
         const content = readFileSync(workflowPath, 'utf8');
         return { content: [{ type: 'text', text: content }] };
       } else if (args.action === 'create') {
+        let plan;
+        try {
+          plan = planCiPipeline(args.projectPath, args, DEFAULT_GODOT_VERSION);
+        } catch (error: unknown) {
+          return createErrorResponse(error instanceof Error ? error.message : String(error));
+        }
         if (!existsSync(workflowDir)) mkdirSync(workflowDir, { recursive: true });
-        const imageTag = (args.godotVersion || DEFAULT_GODOT_VERSION).replace(/-stable$/, '');
-        const platforms = args.platforms || ['Linux'];
-        const exportSteps = platforms.map((preset: string) => `      - name: Export game
-        env:
-          PRESET: ${JSON.stringify(preset)}
-        run: |
-          mkdir -p "build/$PRESET"
-          godot --headless --export-release "$PRESET" "build/$PRESET/game"`).join('\n');
-        const workflow = `name: Godot Export
-on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
-jobs:
-  export:
-    runs-on: ubuntu-latest
-    container:
-      image: barichello/godot-ci:${imageTag}
-    env:
-      XDG_DATA_HOME: /root/.local/share
-    steps:
-      - uses: actions/checkout@v4
-${exportSteps}
-      - uses: actions/upload-artifact@v4
-        with:
-          name: game-builds
-          path: build/
-`;
-        writeFileSync(workflowPath, workflow, 'utf8');
-        return { content: [{ type: 'text', text: `CI pipeline created at .github/workflows/godot-export.yml for platforms: ${platforms.join(', ')}` }] };
+        writeFileSync(workflowPath, buildWorkflow(plan), 'utf8');
+        const summary = {
+          workflow: WORKFLOW_PATH,
+          godot: plan.release.tag + (plan.dotnet.length ? ' (.NET)' : ''),
+          exports: plan.presets.map(preset => ({ preset: preset.name, platform: preset.platform, output: preset.output })),
+          ...(plan.skipped.length ? { skipped: plan.skipped } : {}),
+          ...(plan.presets.some(preset => preset.android) ? { secrets: ANDROID_SECRETS } : {}),
+          ...(plan.notes.length ? { notes: plan.notes } : {}),
+        };
+        return { content: [{ type: 'text', text: JSON.stringify(summary) }] };
       }
       return createErrorResponse(`Unknown action: ${args.action}`);
     } catch (error: any) {

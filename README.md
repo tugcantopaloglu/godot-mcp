@@ -29,6 +29,7 @@ The original godot-mcp provided 20 tools for basic project management and scene 
 - `gdscript_lsp` asks Godot's GDScript language server for a symbol's definition, references or hover documentation, or a script's outline. `gdscript_rename` renames a symbol in every script that uses it, previewing the edits until `apply` is true and listing mentions the language server could not resolve. See [GDScript code intelligence](#gdscript-code-intelligence).
 - `editor_bridge`, `editor_get_state` and `editor_edit` edit the scene open in the Godot editor through an optional editor plugin. Each call is one undo step, so the editor never holds a stale copy and Ctrl+Z undoes the change. See [Editing in the open editor](#editing-in-the-open-editor).
 - MCP prompts for common workflows (`implement_feature`, `fix_errors`, `review_scene`, `rename_symbol`, `check_motion`) and resources for the workflow guide and engine class references (`godot://api/{className}`, with class name completion). See [Prompts and Resources](#prompts-and-resources).
+- `manage_ci_pipeline` downloads the official Godot build and export templates, checked against the release's SHA-512 sums, instead of the `barichello/godot-ci` image, so a new Godot release works the day it ships. It exports each preset with the file name its platform needs, and Android presets now export: the workflow installs JDK 17 and the Android SDK packages their Godot release requires, then signs with a keystore from repository secrets or a throwaway debug key. C# projects use the .NET build and SDK. See [Exporting in GitHub Actions](#exporting-in-github-actions).
 - The server sends instructions with the initialize result: check APIs with `lookup_godot_api`, edit scenes with the scene tools, validate after writing scripts, and run the game before using `game_*` tools. Clients that defer tool definitions show these before any schema.
 
 ### New in 3.4
@@ -915,6 +916,35 @@ renames uses it can resolve statically. `unresolvedMentions` lists every other p
 the old name appears in scripts, scenes, resources and `project.godot`, such as
 untyped calls, `has_method("name")` strings and scene signal connections, for review
 by hand.
+
+### Exporting in GitHub Actions
+
+`manage_ci_pipeline` with `action: "create"` writes `.github/workflows/godot-export.yml`.
+The workflow downloads the official Godot build and export templates for `godotVersion`
+(default 4.8) from `godotengine/godot-builds`, checks them against the release's
+`SHA512-SUMS.txt`, and caches them between runs. It imports the project, then exports
+each preset in `platforms`, or every preset in `export_presets.cfg` if you leave it out,
+to `build/<preset>/` and uploads one artifact per preset. Commit `export_presets.cfg`;
+the workflow has nothing to export without it. iOS and visionOS presets are skipped,
+because they need macOS with Xcode.
+
+Android presets get JDK 17 and the SDK packages that their Godot release requires
+(API 36 and build-tools 36.1.0 for Godot 4.7 and later). A runner without an Android
+SDK downloads Google's command-line tools and checks the archive's SHA-1. For signed
+release builds, add three repository secrets:
+
+| Secret | Value |
+|--------|-------|
+| `ANDROID_KEYSTORE_BASE64` | The release keystore, base64-encoded (`base64 -w0 release.keystore`) |
+| `ANDROID_KEYSTORE_ALIAS` | The key alias |
+| `ANDROID_KEYSTORE_PASSWORD` | The keystore password |
+
+Without them, for example on pull requests from forks, Android presets export debug
+builds signed with a throwaway key, and the run shows a warning. Presets with
+`gradle_build/use_gradle_build` install the Android build template unless
+`android/build` is committed; Godot before 4.3 cannot do that from the command line.
+C# projects use the .NET build of Godot and install the .NET SDK their `.csproj`
+targets.
 
 ### Testing and API lookup
 

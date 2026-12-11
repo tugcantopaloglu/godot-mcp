@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { spawnSync } from 'child_process';
@@ -48,12 +48,20 @@ describe('Godot project configuration over MCP', () => {
     ['4.5', '4.5'],
   ])('generates matching export assets for version %s', async (godotVersion, version) => {
     const projectPath = project();
+    writeFileSync(join(projectPath, 'export_presets.cfg'), '[preset.0]\n\nname="Desktop Linux"\nplatform="Linux"\n\n[preset.1]\n\nname="Phone"\nplatform="Android"\n');
     const request = { action: 'create', godotVersion };
-    await call('manage_ci_pipeline', projectPath, { ...request, platforms: ['Desktop Linux'] });
+    const created = JSON.parse(await call('manage_ci_pipeline', projectPath, { ...request, platforms: ['Desktop Linux'] }));
+    expect(created).toEqual({
+      workflow: '.github/workflows/godot-export.yml',
+      godot: `${version}-stable`,
+      exports: [{ preset: 'Desktop Linux', platform: 'Linux', output: 'build/Desktop-Linux/game.x86_64' }],
+    });
     const workflow = await call('manage_ci_pipeline', projectPath, { action: 'read' });
-    expect(workflow).toContain(`image: barichello/godot-ci:${version}\n`);
-    expect(workflow).toContain('XDG_DATA_HOME: /root/.local/share');
+    expect(workflow).toContain(`GODOT_VERSION: ${version}-stable\n`);
+    expect(workflow).toContain('godot-builds/releases/download/$GODOT_VERSION');
     expect(workflow).toContain('PRESET: "Desktop Linux"');
+    expect(workflow).not.toContain('barichello');
+    expect(workflow).not.toContain('setup-java');
 
     await call('manage_docker_export', projectPath, { ...request, exportPreset: 'Desktop Linux' });
     const dockerfile = await call('manage_docker_export', projectPath, { action: 'read' });
@@ -62,6 +70,31 @@ describe('Godot project configuration over MCP', () => {
     expect(dockerfile).toContain('godot-builds/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_export_templates.tpz');
     expect(dockerfile).toContain('export_templates/$(cat templates/version.txt)');
     expect(dockerfile).toContain('"--export-release", "Desktop Linux", "build/game"');
+  });
+
+  it('reports Android signing secrets and refuses presets it cannot export', async () => {
+    const projectPath = project();
+    writeFileSync(join(projectPath, 'export_presets.cfg'), '[preset.0]\n\nname="Phone"\nplatform="Android"\n\n[preset.1]\n\nname="iPhone"\nplatform="iOS"\n');
+    const created = JSON.parse(await call('manage_ci_pipeline', projectPath, { action: 'create' }));
+    expect(created.exports).toEqual([{ preset: 'Phone', platform: 'Android', output: 'build/Phone/game.apk' }]);
+    expect(created.skipped).toEqual([expect.objectContaining({ name: 'iPhone', platform: 'iOS' })]);
+    expect(created.secrets).toEqual(['ANDROID_KEYSTORE_BASE64', 'ANDROID_KEYSTORE_ALIAS', 'ANDROID_KEYSTORE_PASSWORD']);
+    const workflow = await call('manage_ci_pipeline', projectPath, { action: 'read' });
+    expect(workflow).toContain('"build-tools;36.1.0" "platforms;android-36"');
+
+    for (const [args, message] of [
+      [{ platforms: ['iPhone'] }, /needs? macOS with Xcode/],
+      [{ platforms: ['Console'] }, /No export preset named "Console"/],
+      [{ godotVersion: 'latest' }, /Godot 4 version/],
+    ] as const) {
+      const result: any = await client.callTool({ name: 'manage_ci_pipeline', arguments: { projectPath, action: 'create', ...args } });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toMatch(message);
+    }
+    const bare = project();
+    const missing: any = await client.callTool({ name: 'manage_ci_pipeline', arguments: { projectPath: bare, action: 'create' } });
+    expect(missing.content[0].text).toMatch(/No export_presets.cfg/);
+    expect(existsSync(join(bare, '.github'))).toBe(false);
   });
 
   it('merges keys into input actions that Godot 4.8 saved with one Object property per line', async () => {
