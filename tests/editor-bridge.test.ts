@@ -152,7 +152,11 @@ describe('editor tools over MCP', () => {
   });
 
   afterAll(async () => {
-    editor?.kill('SIGKILL');
+    if (editor && editor.exitCode === null && editor.signalCode === null) {
+      const exited = new Promise(resolveExit => editor!.once('exit', resolveExit));
+      editor.kill('SIGKILL');
+      await exited;
+    }
     await client.close();
     await server.server.close();
     for (const listener of added) process.removeListener('SIGINT', listener);
@@ -189,7 +193,10 @@ describe('editor tools over MCP', () => {
     beforeAll(async () => {
       dir = project();
       expect(await call('editor_bridge', { projectPath: dir, action: 'install' })).toMatchObject({ installed: true, enabled: true });
-      editor = spawn(process.env.GODOT_SMOKE_PATH!, ['--headless', '--editor', '--path', dir], { stdio: 'ignore' });
+      // Godot's Windows console wrapper exits before the engine it starts lets go of the project folder.
+      const smoke = process.env.GODOT_SMOKE_PATH!;
+      const engine = smoke.replace(/_console\.exe$/i, '.exe');
+      editor = spawn(existsSync(engine) ? engine : smoke, ['--headless', '--editor', '--path', dir], { stdio: 'ignore' });
       const deadline = Date.now() + 90_000;
       while (!(await call('editor_bridge', { projectPath: dir, action: 'status' })).running) {
         if (Date.now() > deadline) throw new Error('The editor bridge did not start.');

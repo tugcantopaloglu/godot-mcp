@@ -113,6 +113,14 @@ describe('language server message framing', () => {
   });
 });
 
+describe('an editor that exits while starting', () => {
+  it('reports how it ended and what it printed', async () => {
+    // Node stands in for the editor: it refuses --headless with a message and exit code 9.
+    const failure = GdscriptLspSession.start(process.execPath, project());
+    await expect(failure).rejects.toThrow(/exited \(exit code 9\) before its language server started\.\n.*bad option: --headless/);
+  }, 30_000);
+});
+
 describe('argument checks before Godot starts', () => {
   const pool = new GdscriptLspPool();
   const dir = project();

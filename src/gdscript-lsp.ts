@@ -228,15 +228,20 @@ export class GdscriptLspSession {
     for (const stream of [child.stdout!, child.stderr!]) {
       stream.setEncoding('utf8').on('data', (chunk: string) => { this.log = (this.log + chunk).slice(-LOG_LENGTH); });
     }
-    let exited = false;
+    let exited = '';
     this.exit = new Promise(resolveExit => child.once('exit', () => resolveExit()));
-    child.once('exit', () => {
-      exited = true;
+    // 'exit' can come before the editor's last output has been read; 'close' comes after it.
+    const outputRead = new Promise<void>(resolveRead => child.once('close', () => resolveRead()));
+    child.once('exit', (code, signal) => {
+      exited = signal ? `signal ${signal}` : `exit code ${code}`;
       void this.close();
     });
     const deadline = Date.now() + START_TIMEOUT_MS;
     while (!this.socket) {
-      if (exited) throw new Error(`The Godot editor exited before its language server started.\n${this.logTail()}`);
+      if (exited) {
+        await Promise.race([outputRead, delay(1_000, undefined, { ref: false })]);
+        throw new Error(`The Godot editor exited (${exited}) before its language server started.\n${this.logTail()}`);
+      }
       if (Date.now() > deadline) throw new Error(`The Godot language server did not start within ${START_TIMEOUT_MS / 1000} s.\n${this.logTail()}`);
       await new Promise(resolveWait => setTimeout(resolveWait, 250));
       this.socket = await new Promise<Socket | undefined>(resolveSocket => {
