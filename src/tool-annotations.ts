@@ -47,7 +47,7 @@ export const DESTRUCTIVE: ReadonlySet<string> = new Set([
   'create_csharp_script', 'manage_autoloads', 'manage_input_map', 'manage_export_presets', 'export_project',
   'rename_file', 'manage_resource', 'create_script', 'manage_scene_signals', 'manage_layers', 'manage_plugins',
   'manage_shader', 'manage_theme_resource', 'set_main_scene', 'manage_scene_structure', 'manage_translations',
-  'manage_ci_pipeline', 'manage_docker_export',
+  'manage_ci_pipeline', 'manage_docker_export', 'batch_scene_operations',
   // Runtime tools that can write files, run arbitrary code or send requests to other machines.
   'game_eval', 'game_resource', 'game_serialize_state', 'game_script', 'game_remove_node', 'game_http_request',
   'game_websocket', 'game_multiplayer', 'game_rpc',

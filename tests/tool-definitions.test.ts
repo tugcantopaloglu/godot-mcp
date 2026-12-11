@@ -20,7 +20,7 @@ const ALL_TOOL_NAMES = [
   'game_connect_signal', 'game_disconnect_signal', 'game_emit_signal',
   'game_play_animation', 'game_tween_property', 'game_get_nodes_in_group',
   'game_find_nodes_by_class', 'game_reparent_node', 'attach_script',
-  'create_resource',
+  'create_resource', 'batch_scene_operations',
   // File I/O tools
   'read_file', 'write_file', 'delete_file', 'create_directory',
   // Error/Log capture tools
@@ -72,8 +72,8 @@ beforeAll(() => {
 });
 
 describe('Tool definitions', () => {
-  it('defines exactly 163 tools', () => {
-    expect(ALL_TOOL_NAMES).toHaveLength(163);
+  it('defines exactly 164 tools', () => {
+    expect(ALL_TOOL_NAMES).toHaveLength(164);
   });
 
   it('all tool names are unique', () => {

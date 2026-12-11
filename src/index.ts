@@ -9,7 +9,7 @@
 
 import { fileURLToPath } from 'url';
 import { join, dirname, basename, normalize, resolve, relative } from 'path';
-import { existsSync, readdirSync, readFileSync, writeFileSync, copyFileSync, constants, lstatSync, statSync, unlinkSync, mkdirSync, renameSync, realpathSync, openSync, closeSync } from 'fs';
+import { existsSync, readdirSync, readFileSync, writeFileSync, copyFileSync, constants, lstatSync, statSync, unlinkSync, mkdirSync, renameSync, realpathSync, openSync, closeSync, rmSync } from 'fs';
 import { randomUUID } from 'crypto';
 import { spawn, execFile, type ChildProcessWithoutNullStreams } from 'child_process';
 import { once } from 'events';
@@ -37,6 +37,8 @@ import { runProjectTests } from './project-tests.js';
 import { diagnoseProjectScenes, MAX_SCENE_DIAGNOSTIC_PATHS, MAX_SCENE_DIAGNOSTIC_PATH_LENGTH } from './project-scene-diagnostics.js';
 import { moveProjectResource } from './resource-move.js';
 import { runDotnetBuild } from './dotnet-build.js';
+import { MAX_BATCH_OPERATIONS, BATCH_TOOLS, planBatch, readBatchResults } from './scene-batch.js';
+import { tmpdir } from 'os';
 import { CALL_TOOL, CATALOG_TOOL, COMPACT_TOOLS, ToolCatalog, parseToolMode, type ToolMode } from './tool-catalog.js';
 import { annotateTools } from './tool-annotations.js';
 import { serverInstructions } from './server-instructions.js';
@@ -836,6 +838,43 @@ export class GodotServer {
   }
 
   /**
+   * Run the operations script and return its output whatever the exit code, for callers
+   * such as batches that read per-operation results from the output. Parameters too long
+   * for a command line go through a temporary file that the script reads as "@path".
+   */
+  private async runOperationProcess(
+    operation: string,
+    params: OperationParams,
+    projectPath: string,
+    timeoutMs: number,
+  ): Promise<{ stdout: string; stderr: string; exitCode: number | null }> {
+    if (!this.godotPath) {
+      await this.detectGodotPath();
+      if (!this.godotPath) throw new Error('Could not find a valid Godot executable path');
+    }
+    const json = JSON.stringify(convertCamelToSnakeCase(params));
+    let paramsFile: string | null = null;
+    if (json.length > 8000) {
+      paramsFile = join(tmpdir(), `godot-mcp-params-${randomUUID()}.json`);
+      writeFileSync(paramsFile, json, { encoding: 'utf8', mode: 0o600 });
+    }
+    const args = ['--headless', '--path', projectPath, '--script', this.operationsScriptPath, operation, paramsFile ? `@${paramsFile}` : json];
+    if (this.godotDebugMode) args.push('--debug-godot');
+    try {
+      const { stdout, stderr } = await execFileAsync(this.engineExecutable(), args, {
+        windowsHide: true, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024,
+      });
+      return { stdout, stderr, exitCode: 0 };
+    } catch (error: any) {
+      if (error?.killed) throw new Error(`Godot did not finish within ${Math.round(timeoutMs / 1000)} seconds.`);
+      if (typeof error?.code !== 'number') throw error;
+      return { stdout: error.stdout ?? '', stderr: error.stderr ?? '', exitCode: error.code };
+    } finally {
+      if (paramsFile) rmSync(paramsFile, { force: true });
+    }
+  }
+
+  /**
    * Get the structure of a Godot project
    * @param projectPath Path to the Godot project
    * @returns Object representing the project structure
@@ -1104,6 +1143,32 @@ export class GodotServer {
               },
             },
             required: ['projectPath'],
+          },
+        },
+        {
+          name: 'batch_scene_operations',
+          description: 'Run several headless scene and resource edits in one Godot launch',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: { type: 'string', description: 'Godot project path' },
+              operations: {
+                type: 'array',
+                minItems: 1,
+                maxItems: MAX_BATCH_OPERATIONS,
+                description: 'Edits in order; later ones see what earlier ones saved',
+                items: {
+                  type: 'object',
+                  properties: {
+                    tool: { type: 'string', enum: Object.keys(BATCH_TOOLS), description: 'Scene tool to run' },
+                    args: { type: 'object', description: "That tool's arguments, without projectPath" },
+                  },
+                  required: ['tool'],
+                },
+              },
+              stopOnError: { type: 'boolean', default: true, description: 'Skip the remaining edits after one fails' },
+            },
+            required: ['projectPath', 'operations'],
           },
         },
         {
@@ -3610,6 +3675,8 @@ export class GodotServer {
         return await this.handleRunProjectTests(toolArgs);
       case 'dotnet_build':
         return await this.handleDotnetBuild(toolArgs);
+      case 'batch_scene_operations':
+        return await this.handleBatchSceneOperations(toolArgs);
       case 'get_project_diagnostics':
         return await this.handleGetProjectDiagnostics(toolArgs);
       case 'list_projects':
@@ -5239,6 +5306,32 @@ export class GodotServer {
       return { content: [{ type: 'text', text: JSON.stringify(result) }] };
     } catch (error) {
       return createErrorResponse(`Godot API lookup failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private async handleBatchSceneOperations(args: any) {
+    args = normalizeParameters(args || {});
+    if (typeof args.projectPath !== 'string' || !args.projectPath) return createErrorResponse('projectPath is required.');
+    if (!existsSync(join(args.projectPath, 'project.godot'))) return createErrorResponse(`Not a valid Godot project: ${args.projectPath}`);
+    if (args.stopOnError !== undefined && typeof args.stopOnError !== 'boolean') return createErrorResponse('stopOnError must be true or false.');
+    let plan;
+    try {
+      plan = planBatch(args.projectPath, args.operations, ALLOWED_PROJECT_ROOTS);
+    } catch (error: unknown) {
+      return createErrorResponse(error instanceof Error ? error.message : String(error));
+    }
+    try {
+      const run = await this.runOperationProcess('batch', {
+        // convertCamelToSnakeCase does not enter arrays, so each operation's params are converted here.
+        operations: plan.map(entry => ({ operation: entry.operation, params: convertCamelToSnakeCase(entry.params) })),
+        stopOnError: args.stopOnError ?? true,
+      }, args.projectPath, 120_000 + plan.length * 15_000);
+      const results = readBatchResults(plan, run.stdout, run.stderr);
+      const count = (status: string) => results.filter(result => result.status === status).length;
+      const report = { success: count('ok') === results.length, completed: count('ok'), failed: count('failed'), notRun: count('not_run'), results };
+      return { content: [{ type: 'text', text: JSON.stringify(report) }], ...(report.success ? {} : { isError: true }) };
+    } catch (error: unknown) {
+      return createErrorResponse(`batch_scene_operations failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 

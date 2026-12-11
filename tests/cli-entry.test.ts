@@ -25,7 +25,7 @@ it('initializes the stdio server when its executable is reached through a direct
     const manifest = JSON.parse(readFileSync(join(build, '..', 'package.json'), 'utf8'));
     expect(client.getServerVersion()?.version).toBe(manifest.version);
     const { tools } = await client.listTools();
-    expect(tools).toHaveLength(163);
+    expect(tools).toHaveLength(164);
     expect(tools.some(tool => tool.name === 'read_file')).toBe(true);
   } finally {
     await client.close();

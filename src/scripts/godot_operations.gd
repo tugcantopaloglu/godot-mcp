@@ -6,6 +6,13 @@ const SceneDependencies = preload("scene_dependencies.gd")
 
 # Debug mode flag
 var debug_mode = false
+# Set by _fail(). A batch clears it before each operation to learn whether that operation failed.
+var _failed := false
+
+# The operations that a batch may run. read-only and project-wide operations stay single calls.
+const BATCH_OPERATIONS := ["create_scene", "add_node", "load_sprite", "save_scene", "modify_node", "remove_node",
+    "attach_script", "create_resource", "manage_resource", "manage_scene_signals", "manage_theme_resource",
+    "manage_scene_structure"]
 
 func _initialize():
     var args = OS.get_cmdline_args()
@@ -13,26 +20,82 @@ func _initialize():
     var script_index = args.find("--script")
     if script_index < 0 or args.size() < script_index + 4:
         log_error("Usage: godot --headless --script godot_operations.gd <operation> <json_params>")
-        quit(1)
+        _fail()
         return
 
     var operation = args[script_index + 2]
+    var params_text: String = args[script_index + 3]
+    # Parameters too long for a command line arrive as "@" followed by a JSON file path.
+    if params_text.begins_with("@"):
+        params_text = FileAccess.get_file_as_string(params_text.substr(1))
+        if params_text.is_empty():
+            log_error("Could not read operation parameters from " + args[script_index + 3].substr(1))
+            _fail()
+            return
     var json = JSON.new()
-    if json.parse(args[script_index + 3]) != OK:
+    if json.parse(params_text) != OK:
         log_error("Invalid JSON parameters at line %d: %s" % [json.get_error_line(), json.get_error_message()])
-        quit(1)
+        _fail()
         return
     var params = json.data
     if not params is Dictionary:
         log_error("Operation parameters must be a JSON object")
-        quit(1)
+        _fail()
         return
 
     log_info("Executing operation: " + operation)
     # quit() schedules the exit for the end of this frame. Operations can set
     # a nonzero exit code before control returns to the engine.
     quit()
+    _run_operation(operation, params)
+
+
+# Record a failed operation and set a nonzero exit code.
+func _fail() -> void:
+    _failed = true
+    quit(1)
+
+
+# Run several operations in this one process. Each prints BATCH_OPERATION_BEGIN and
+# BATCH_OPERATION_END markers on both streams so the caller can attribute output.
+func batch(params):
+    var operations = params.get("operations")
+    if not operations is Array or operations.is_empty():
+        log_error("batch needs a non-empty operations array")
+        _fail()
+        return
+    var stop_on_error: bool = params.get("stop_on_error", true)
+    var any_failed := false
+    for index in range(operations.size()):
+        var entry = operations[index]
+        var operation = entry.get("operation", "") if entry is Dictionary else ""
+        var operation_params = entry.get("params", {}) if entry is Dictionary else null
+        print("BATCH_OPERATION_BEGIN %d" % index)
+        printerr("BATCH_OPERATION_BEGIN %d" % index)
+        _failed = false
+        if not operation in BATCH_OPERATIONS:
+            log_error("Operation %s cannot run in a batch" % str(operation))
+            _fail()
+        elif not operation_params is Dictionary:
+            log_error("Operation %d needs a params object" % index)
+            _fail()
+        else:
+            _run_operation(operation, operation_params)
+        var ok := not _failed
+        print("BATCH_OPERATION_END " + JSON.stringify({"index": index, "operation": operation, "ok": ok}))
+        printerr("BATCH_OPERATION_END %d" % index)
+        if not ok:
+            any_failed = true
+            if stop_on_error:
+                break
+    _failed = any_failed
+    quit(1 if any_failed else 0)
+
+
+func _run_operation(operation: String, params: Dictionary) -> void:
     match operation:
+        "batch":
+            batch(params)
         "create_scene":
             create_scene(params)
         "add_node":
@@ -67,7 +130,7 @@ func _initialize():
             manage_scene_structure(params)
         _:
             log_error("Unknown operation: " + operation)
-            quit(1)
+            _fail()
 
 # Logging functions
 func log_debug(message):
@@ -139,8 +202,14 @@ func _resource_path(path: String) -> String:
     return path if path.begins_with("res://") else "res://" + path
 
 
+# A batch can change a scene or resource between operations, and saves go through a
+# staging file, so the resource cache may hold an older copy. Always read from disk.
+func _load_fresh(path: String, type_hint: String = "") -> Resource:
+    return ResourceLoader.load(path, type_hint, ResourceLoader.CACHE_MODE_REPLACE_DEEP)
+
+
 func _load_scene_root(path: String) -> Node:
-    var scene = load(path) as PackedScene
+    var scene = _load_fresh(path) as PackedScene
     if scene == null or not scene.can_instantiate():
         printerr("Failed to load scene: " + path)
         return null
@@ -188,6 +257,13 @@ func _save_resource(resource: Resource, path: String, verify := Callable()) -> E
         error = ERR_INVALID_DATA
     if error == OK:
         error = DirAccess.rename_absolute(staging, path)
+    if error == OK and uid != ResourceUID.INVALID_ID:
+        # Saving registered the UID for the staging file. Point it at the final path so
+        # later operations in the same process resolve the UID to a file that exists.
+        if ResourceUID.has_id(uid):
+            ResourceUID.set_id(uid, path)
+        else:
+            ResourceUID.add_id(uid, path)
     if error != OK and FileAccess.file_exists(staging):
         DirAccess.remove_absolute(staging)
     return error
@@ -320,14 +396,14 @@ func create_scene(params):
     var path = _resource_path(params.scene_path)
     var scene_root = _instantiate_node(params.get("root_node_type", "Node2D"))
     if scene_root == null:
-        quit(1)
+        _fail()
         return
     scene_root.name = "root"
     var node_class: String = scene_root.get_class()
     var saved = _save_verified_node(scene_root, scene_root, path, {})
     scene_root.free()
     if not saved:
-        quit(1)
+        _fail()
         return
     print("Scene created successfully at: " + path)
     _report_scene_write(path, {"checks": ["node"], "nodePath": ".", "nodeType": node_class})
@@ -340,11 +416,11 @@ func add_node(params):
         instance_path = _resource_path(instance_path).simplify_path()
         if SceneDependencies.references(instance_path, path):
             printerr("Instancing %s in %s would create a scene dependency cycle" % [instance_path, path])
-            quit(1)
+            _fail()
             return
     var scene_root = _load_scene_root(path)
     if scene_root == null:
-        quit(1)
+        _fail()
         return
     var parent_path = params.get("parent_node_path", "root")
     var node_path_value := NodePath(parent_path)
@@ -352,26 +428,26 @@ func add_node(params):
     if parent == null or (parent != scene_root and not scene_root.is_ancestor_of(parent)):
         printerr("Parent node not found in the scene: " + parent_path)
         scene_root.free()
-        quit(1)
+        _fail()
         return
     var node_name = params.node_name
     if node_name.is_empty() or node_name.validate_node_name() != node_name or parent.has_node(NodePath(node_name)):
         printerr("Invalid or duplicate child node name: " + node_name)
         scene_root.free()
-        quit(1)
+        _fail()
         return
     var new_node: Node
     if instance_path.is_empty():
         new_node = _instantiate_node(params.node_type)
     else:
-        var source_scene := ResourceLoader.load(instance_path, "PackedScene") as PackedScene
+        var source_scene := _load_fresh(instance_path, "PackedScene") as PackedScene
         if source_scene != null and source_scene.can_instantiate():
             new_node = source_scene.instantiate(PackedScene.GEN_EDIT_STATE_INSTANCE)
         if new_node == null:
             printerr("Failed to instantiate scene: " + instance_path)
     if new_node == null:
         scene_root.free()
-        quit(1)
+        _fail()
         return
     new_node.name = node_name
     parent.add_child(new_node)
@@ -383,7 +459,7 @@ func add_node(params):
     saved = saved and _save_verified_node(scene_root, new_node, path, expected_properties, instance_path)
     scene_root.free()
     if not saved:
-        quit(1)
+        _fail()
         return
     var evidence := {"checks": ["node", "properties"], "nodePath": node_path,
         "nodeType": node_class, "properties": expected_properties.keys()}
@@ -400,27 +476,27 @@ func load_sprite(params):
     var path = _resource_path(params.scene_path)
     var scene_root = _load_scene_root(path)
     if scene_root == null:
-        quit(1)
+        _fail()
         return
     var sprite = _resolve_scene_node(scene_root, params.node_path)
     if not (sprite is Sprite2D or sprite is Sprite3D or sprite is TextureRect):
         printerr("Sprite node missing or incompatible: " + params.node_path)
         scene_root.free()
-        quit(1)
+        _fail()
         return
     var texture_path = _resource_path(params.texture_path)
     var texture = load(texture_path) as Texture2D
     if texture == null:
         printerr("Failed to load texture: " + texture_path)
         scene_root.free()
-        quit(1)
+        _fail()
         return
     sprite.texture = texture
     var node_path := str(scene_root.get_path_to(sprite))
     var saved := _save_verified_node(scene_root, sprite, path, {"texture": texture})
     scene_root.free()
     if not saved:
-        quit(1)
+        _fail()
         return
     print("Sprite loaded successfully with texture: " + texture_path)
     _report_scene_write(path, {"checks": ["node", "texture"], "nodePath": node_path, "texturePath": texture_path})
@@ -434,15 +510,15 @@ func export_mesh_library(params):
     if not output_path.begins_with("res://"):
         output_path = "res://" + output_path
 
-    var scene = load(scene_path) as PackedScene
+    var scene = _load_fresh(scene_path) as PackedScene
     if scene == null:
         printerr("Failed to load scene: " + scene_path)
-        quit(1)
+        _fail()
         return
     var scene_root = scene.instantiate()
     if scene_root == null:
         printerr("Failed to instantiate scene: " + scene_path)
-        quit(1)
+        _fail()
         return
 
     # Items occupy individual GridMap cells. Ignore their layout in the source
@@ -487,19 +563,19 @@ func export_mesh_library(params):
     scene_root.free()
     if item_id == 0:
         printerr("No valid meshes found in the scene for the requested items")
-        quit(1)
+        _fail()
         return
 
     var dir_error = DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(output_path.get_base_dir()))
     if dir_error != OK:
         printerr("Failed to create MeshLibrary directory: " + error_string(dir_error))
-        quit(1)
+        _fail()
         return
 
     var save_error = _save_resource(mesh_library, output_path)
     if save_error != OK:
         printerr("Failed to save MeshLibrary: " + error_string(save_error))
-        quit(1)
+        _fail()
         return
     print("MeshLibrary exported successfully with " + str(item_id) + " items to: " + output_path)
 
@@ -547,7 +623,7 @@ func get_uid(params):
     var path = _resource_path(params.file_path)
     if not FileAccess.file_exists(path):
         printerr("File does not exist: " + path)
-        quit(1)
+        _fail()
         return
     var uid = _read_resource_uid(path)
     var result = {"file": path, "absolutePath": ProjectSettings.globalize_path(path), "exists": uid != ResourceUID.INVALID_ID}
@@ -568,7 +644,7 @@ func resave_resources(_params):
         var dir = DirAccess.open(folder)
         if dir == null:
             printerr("Cannot scan resource directory: " + folder)
-            quit(1)
+            _fail()
             return
         for child in dir.get_directories():
             var child_path = folder.path_join(child)
@@ -587,7 +663,7 @@ func resave_resources(_params):
                 "gd", "gdshader", "gdshaderinc":
                     if not FileAccess.file_exists(path + ".uid") or _read_resource_uid(path) == ResourceUID.INVALID_ID:
                         printerr("Godot import did not generate a valid UID for: " + path)
-                        quit(1)
+                        _fail()
                         return
                     verified_sidecars += 1
 
@@ -595,22 +671,22 @@ func resave_resources(_params):
         var resource = ResourceLoader.load(path)
         if resource == null:
             printerr("Cannot load resource for UID update: " + path)
-            quit(1)
+            _fail()
             return
         var error = ResourceSaver.save(resource, path)
         if error != OK or _read_resource_uid(path) == ResourceUID.INVALID_ID:
             printerr("Could not persist resource UID: " + path)
-            quit(1)
+            _fail()
             return
     print("UID_RESULT " + JSON.stringify({"scenesResaved": scenes.size(), "resourcesAssigned": resources_without_uid.size(), "sidecarsVerified": verified_sidecars}))
 
 
 func save_scene(params):
     var source_path = _resource_path(params.scene_path)
-    var scene := load(source_path) as PackedScene
+    var scene := _load_fresh(source_path) as PackedScene
     if scene == null or not scene.can_instantiate():
         printerr("Failed to load scene: " + source_path)
-        quit(1)
+        _fail()
         return
     var original_state := scene.get_state()
     var path = _resource_path(params.get("new_path", source_path))
@@ -621,7 +697,7 @@ func save_scene(params):
         if _stored_connections(original_state) != _stored_connections(restored_state):
             return "the stored signal connections changed while saving"
         return ""):
-        quit(1)
+        _fail()
         return
     print("Scene saved successfully to: " + path)
     _report_scene_write(path, {"checks": ["nodeStructure", "storedConnections"],
@@ -796,7 +872,7 @@ func _variant_to_string(value) -> String:
 func read_scene(params):
     if not params.has("scene_path"):
         printerr("scene_path is required")
-        quit(1)
+        _fail()
         return
 
     var full_scene_path = params.scene_path
@@ -807,10 +883,10 @@ func read_scene(params):
 
     if not FileAccess.file_exists(full_scene_path):
         printerr("Scene file does not exist at: " + full_scene_path)
-        quit(1)
+        _fail()
         return
 
-    var scene = load(full_scene_path) as PackedScene
+    var scene = _load_fresh(full_scene_path) as PackedScene
     if not scene:
         printerr("Failed to load scene: " + full_scene_path)
         printerr("The scene may reference missing external resources.")
@@ -823,13 +899,13 @@ func read_scene(params):
             print(JSON.stringify({"error": "Failed to instantiate scene, returning raw text", "raw": raw_content.substr(0, 4096)}))
             print("SCENE_JSON_END")
             return
-        quit(1)
+        _fail()
         return
 
     var scene_root = scene.instantiate()
     if scene_root == null:
         printerr("Failed to instantiate scene: " + full_scene_path)
-        quit(1)
+        _fail()
         return
 
     var tree_data = _walk_scene_tree(scene_root)
@@ -889,13 +965,13 @@ func modify_node(params):
     var path = _resource_path(params.scene_path)
     var scene_root = _load_scene_root(path)
     if scene_root == null:
-        quit(1)
+        _fail()
         return
     var target = _resolve_scene_node(scene_root, params.node_path)
     if target == null:
         printerr("Node not found: " + params.node_path)
         scene_root.free()
-        quit(1)
+        _fail()
         return
     var expected_properties: Dictionary = {}
     var saved := _set_properties(target, params.properties, expected_properties)
@@ -903,7 +979,7 @@ func modify_node(params):
     saved = saved and _save_verified_node(scene_root, target, path, expected_properties)
     scene_root.free()
     if not saved:
-        quit(1)
+        _fail()
         return
     print("Node modified successfully in: " + path)
     _report_scene_write(path, {"checks": ["node", "properties"], "nodePath": node_path,
@@ -914,13 +990,13 @@ func remove_node(params):
     var path = _resource_path(params.scene_path)
     var scene_root = _load_scene_root(path)
     if scene_root == null:
-        quit(1)
+        _fail()
         return
     var target = _resolve_scene_node(scene_root, params.node_path)
     if target == null or target == scene_root:
         printerr("Cannot remove root or missing node: " + params.node_path)
         scene_root.free()
-        quit(1)
+        _fail()
         return
     var removed_name = target.name
     var removed_path: NodePath = scene_root.get_path_to(target)
@@ -929,7 +1005,7 @@ func remove_node(params):
         return "removed node %s is still present" % removed_path if restored.has_node(removed_path) else "")
     scene_root.free()
     if not saved:
-        quit(1)
+        _fail()
         return
     print("Node '%s' removed successfully from: %s" % [removed_name, path])
     _report_scene_write(path, {"checks": ["nodeAbsent"], "nodePath": str(removed_path)})
@@ -939,32 +1015,32 @@ func attach_script(params):
     var path = _resource_path(params.scene_path)
     var scene_root = _load_scene_root(path)
     if scene_root == null:
-        quit(1)
+        _fail()
         return
     var target = _resolve_scene_node(scene_root, params.node_path)
     if target == null:
         printerr("Node not found: " + params.node_path)
         scene_root.free()
-        quit(1)
+        _fail()
         return
     var script_path = _resource_path(params.script_path)
     var script = load(script_path) as Script
     if script == null or not script.can_instantiate() or not target.is_class(script.get_instance_base_type()):
         printerr("Invalid or incompatible script: " + script_path)
         scene_root.free()
-        quit(1)
+        _fail()
         return
     target.set_script(script)
     var node_path := str(scene_root.get_path_to(target))
     if target.get_script() != script:
         printerr("Failed to attach script: " + script_path)
         scene_root.free()
-        quit(1)
+        _fail()
         return
     var saved := _save_verified_node(scene_root, target, path, {})
     scene_root.free()
     if not saved:
-        quit(1)
+        _fail()
         return
     print("Script '%s' attached successfully to node in: %s" % [script_path, path])
     _report_scene_write(path, {"checks": ["node", "script"], "nodePath": node_path, "scriptPath": script_path})
@@ -973,27 +1049,27 @@ func attach_script(params):
 func create_resource(params):
     if not params.has("resource_type") or not params.has("resource_path"):
         printerr("resource_type and resource_path are required")
-        quit(1)
+        _fail()
         return
 
     var resource_type = params.resource_type
     if not ClassDB.class_exists(resource_type):
         printerr("Unknown resource type: " + resource_type)
-        quit(1)
+        _fail()
         return
     if not ClassDB.is_parent_class(resource_type, "Resource"):
         printerr("Type " + resource_type + " is not a Resource subclass")
-        quit(1)
+        _fail()
         return
     if not ClassDB.can_instantiate(resource_type):
         printerr("Cannot instantiate resource type: " + resource_type)
-        quit(1)
+        _fail()
         return
 
     var resource = ClassDB.instantiate(resource_type) as Resource
     var full_path = _resource_path(params.resource_path)
     if not _write_resource(resource, full_path, params.get("properties", {})):
-        quit(1)
+        _fail()
         return
     print("Resource created successfully at: " + full_path)
 
@@ -1037,16 +1113,16 @@ func manage_resource(params):
     var action = params.get("action", "read")
     if action not in ["read", "modify"]:
         printerr("Unknown manage_resource action: " + action)
-        quit(1)
+        _fail()
         return
     if not ResourceLoader.exists(full_path):
         printerr("Resource not found: " + full_path)
-        quit(1)
+        _fail()
         return
-    var resource = ResourceLoader.load(full_path)
+    var resource = _load_fresh(full_path)
     if resource == null:
         printerr("Failed to load resource: " + full_path)
-        quit(1)
+        _fail()
         return
 
     if action == "read":
@@ -1055,7 +1131,7 @@ func manage_resource(params):
         print("RESOURCE_JSON_END")
         return
     if not _write_resource(resource, full_path, params.get("properties", {})):
-        quit(1)
+        _fail()
         return
     print("Resource modified: " + full_path)
 
@@ -1065,12 +1141,12 @@ func manage_scene_signals(params):
     var full_path = _resource_path(params.get("scene_path", ""))
     if full_path.get_extension().to_lower() != "tscn":
         printerr("Signal editing requires a .tscn scene")
-        quit(1)
+        _fail()
         return
     var file = FileAccess.open(full_path, FileAccess.READ)
     if file == null:
         printerr("Cannot open scene: " + full_path)
-        quit(1)
+        _fail()
         return
     var content = file.get_as_text()
     file.close()
@@ -1084,22 +1160,22 @@ func manage_scene_signals(params):
         return
     if action != "add" and action != "remove":
         printerr("Unknown manage_scene_signals action: " + action)
-        quit(1)
+        _fail()
         return
     var signal_name = params.get("signal_name", "")
     if signal_name.is_empty():
         printerr("signal_name is required to " + action + " a connection")
-        quit(1)
+        _fail()
         return
 
     var evidence: Dictionary = {"signalName": signal_name, "changed": true}
     var verify: Callable
     if action == "add":
-        var scene = load(full_path) as PackedScene
+        var scene = _load_fresh(full_path) as PackedScene
         var scene_root = scene.instantiate() if scene != null else null
         if scene_root == null:
             printerr("Failed to instantiate scene: " + full_path)
-            quit(1)
+            _fail()
             return
         var source_path = params.get("source_path", ".")
         var target_path = params.get("target_path", ".")
@@ -1109,12 +1185,12 @@ func manage_scene_signals(params):
         if source == null or not source.has_signal(signal_name):
             printerr("Source node or signal does not exist: " + signal_name)
             scene_root.free()
-            quit(1)
+            _fail()
             return
         if target == null or method.is_empty() or not target.has_method(method):
             printerr("Target node or method does not exist: " + method)
             scene_root.free()
-            quit(1)
+            _fail()
             return
         verify = func(_scene: PackedScene, restored: Node) -> String:
             var restored_source := restored.get_node_or_null(source_path)
@@ -1131,7 +1207,7 @@ func manage_scene_signals(params):
             scene_root.free()
             if not mismatch.is_empty():
                 printerr("Scene write verification failed for %s: %s" % [full_path, mismatch])
-                quit(1)
+                _fail()
                 return
             evidence["changed"] = false
             print("Signal connection already exists")
@@ -1164,7 +1240,7 @@ func manage_scene_signals(params):
         evidence["removedCount"] = removed_count
         if offset == 0:
             if not _verify_scene_write(full_path, full_path, verify):
-                quit(1)
+                _fail()
                 return
             evidence["changed"] = false
             print("No matching signal connections")
@@ -1178,18 +1254,18 @@ func manage_scene_signals(params):
     file = FileAccess.open(temp_path, FileAccess.WRITE)
     if file == null:
         printerr("Cannot write scene in: " + full_path.get_base_dir())
-        quit(1)
+        _fail()
         return
     var written = file.store_string(content)
     file.close()
     if written and not _verify_scene_write(temp_path, full_path, verify):
         DirAccess.remove_absolute(temp_path)
-        quit(1)
+        _fail()
         return
     if not written or DirAccess.rename_absolute(temp_path, full_path) != OK:
         DirAccess.remove_absolute(temp_path)
         printerr("Failed to save signal connections: " + full_path)
-        quit(1)
+        _fail()
         return
     print("Signal connections saved: " + full_path)
     _report_scene_write(full_path, evidence)
@@ -1257,16 +1333,16 @@ func manage_theme_resource(params):
     elif action in ["read", "modify"]:
         if not ResourceLoader.exists(full_path):
             printerr("Theme not found: " + full_path)
-            quit(1)
+            _fail()
             return
-        theme = ResourceLoader.load(full_path) as Theme
+        theme = _load_fresh(full_path) as Theme
         if theme == null:
             printerr("Failed to load Theme resource: " + full_path)
-            quit(1)
+            _fail()
             return
     else:
         printerr("Unknown manage_theme_resource action: " + action)
-        quit(1)
+        _fail()
         return
 
     if action == "read":
@@ -1275,7 +1351,7 @@ func manage_theme_resource(params):
         print("THEME_JSON_END")
         return
     if not _write_resource(theme, full_path, params.get("properties", {})):
-        quit(1)
+        _fail()
         return
     print(("Theme created at: " if action == "create" else "Theme modified: ") + full_path)
 
@@ -1284,14 +1360,14 @@ func manage_scene_structure(params):
     var path = _resource_path(params.scene_path)
     var scene_root = _load_scene_root(path)
     if scene_root == null:
-        quit(1)
+        _fail()
         return
     var original_node := _resolve_scene_node(scene_root, params.get("node_path", ""))
     var previous_path: NodePath = scene_root.get_path_to(original_node) if original_node != null else NodePath()
     var edited := _edit_scene_structure(scene_root, original_node, params)
     if edited == null:
         scene_root.free()
-        quit(1)
+        _fail()
         return
     var node_path: NodePath = scene_root.get_path_to(edited)
     var action: String = params.get("action", "rename")
@@ -1310,7 +1386,7 @@ func manage_scene_structure(params):
         return "")
     scene_root.free()
     if not saved:
-        quit(1)
+        _fail()
         return
     print("Scene structure saved: " + path)
     _report_scene_write(path, {"checks": ["nodeStructure", "previousNodePath"], "action": action,

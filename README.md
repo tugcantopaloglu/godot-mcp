@@ -8,7 +8,7 @@
 [![](https://img.shields.io/badge/TypeScript-3178C6?style=flat&logo=typescript&logoColor=white 'TypeScript')](https://www.typescriptlang.org/)
 [![](https://img.shields.io/badge/License-MIT-red.svg 'MIT License')](https://opensource.org/licenses/MIT)
 
-A comprehensive [Model Context Protocol](https://modelcontextprotocol.io/introduction) (MCP) server that gives AI assistants **full control** over the Godot game engine. **163 tools** spanning networking, 3D/2D rendering, UI controls, audio effects, animation trees, file I/O, runtime code execution, property inspection, scene manipulation, signal management, physics, project creation, and more.
+A comprehensive [Model Context Protocol](https://modelcontextprotocol.io/introduction) (MCP) server that gives AI assistants **full control** over the Godot game engine. **164 tools** spanning networking, 3D/2D rendering, UI controls, audio effects, animation trees, file I/O, runtime code execution, property inspection, scene manipulation, signal management, physics, project creation, and more.
 
 ## Acknowledgments
 
@@ -16,7 +16,7 @@ This project is built upon and extends [godot-mcp](https://github.com/Coding-Sol
 
 ## What's New (Improvements Over Original)
 
-The original godot-mcp provided 20 tools for basic project management and scene creation. This fork extends it to **163 tools** with the following major additions:
+The original godot-mcp provided 20 tools for basic project management and scene creation. This fork extends it to **164 tools** with the following major additions:
 
 ### Unreleased
 
@@ -24,6 +24,7 @@ The original godot-mcp provided 20 tools for basic project management and scene 
 - `get_project_diagnostics` accepts targeted scene paths. Script validation processes large projects in batches. Runtime signal waits return their arguments, and UI inspection respects parent visibility.
 - Every tool carries MCP annotations: whether it is read-only, can overwrite or delete work, is safe to repeat, or reaches other machines. Clients use them to run read-only calls in parallel and to decide what needs confirmation. Only hints that differ from the spec defaults are sent, which adds about 10 KB to the full tool list.
 - `dotnet_build` builds a C# project with the .NET SDK and returns compiler errors and warnings with file, line, column and code. It names a missing SDK before running MSBuild.
+- `batch_scene_operations` runs up to 50 scene and resource edits in one Godot launch instead of one launch each. Each edit sees the files written by the ones before it, so a batch can create a scene and then instance it elsewhere. All entries are checked before Godot starts, and the result reports each edit as `ok`, `failed` or `not_run`.
 - The server sends instructions with the initialize result: check APIs with `lookup_godot_api`, edit scenes with the scene tools, validate after writing scripts, and run the game before using `game_*` tools. Clients that defer tool definitions show these before any schema.
 
 ### New in 3.4
@@ -95,6 +96,7 @@ For local exports, install the export templates matching your engine in Godot's
 - **`remove_scene_node`** - Remove nodes from scene files
 - **`attach_script`** - Attach GDScript files to nodes in scenes
 - **`create_resource`** - Create .tres resource files (materials, themes, etc.)
+- **`batch_scene_operations`** - Run several edits in one Godot launch. Each entry is `{ tool, args }`, where `tool` is one of `create_scene`, `add_node`, `load_sprite`, `save_scene`, `modify_scene_node`, `remove_scene_node`, `attach_script`, `create_resource`, `manage_resource`, `manage_scene_signals`, `manage_theme_resource` or `manage_scene_structure`, and `args` are that tool's arguments without `projectPath`. By default the batch stops at the first failed edit; pass `stopOnError: false` to run the rest anyway. Edits already written stay written.
 
 ### Project Management
 - **`read_project_settings`** - Parse project.godot as structured JSON
@@ -248,7 +250,7 @@ For local exports, install the export templates matching your engine in Godot's
 - **PackedArray serialization** - Proper JSON arrays instead of string fallback
 - **Graceful error handling** - Scene read fallback to raw .tscn text on missing dependencies
 
-## All 163 Tools
+## All 164 Tools
 
 ### Project Management (9 tools)
 | Tool | Description |
@@ -274,7 +276,7 @@ For local exports, install the export templates matching your engine in Godot's
 | `get_uid` | Read a resource's UID from its scene or resource header, script sidecar, or import metadata. Returns `exists: false` for files without a UID. |
 | `update_project_uids` | Import the project, verify script and shader UID sidecars, resave scenes, and assign UIDs to text resources that lack them. Returns counts for each operation. |
 
-### Headless Scene Operations (5 tools)
+### Headless Scene Operations (6 tools)
 | Tool | Description |
 |------|-------------|
 | `read_scene` | Read full scene tree as JSON |
@@ -282,6 +284,7 @@ For local exports, install the export templates matching your engine in Godot's
 | `remove_scene_node` | Remove a node from a scene file |
 | `attach_script` | Attach a GDScript to a scene node |
 | `create_resource` | Create a .tres resource file |
+| `batch_scene_operations` | Run up to 50 scene and resource edits in one Godot launch, with a status for each |
 
 ### Project Settings and Search (4 tools)
 | Tool | Description |
