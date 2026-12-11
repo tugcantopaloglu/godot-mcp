@@ -3,6 +3,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, renameSync, statSy
 import { createConnection, createServer, type Socket } from 'net';
 import { extname, join, relative } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
+import { setTimeout as delay } from 'timers/promises';
 import { stripVTControlCharacters } from 'util';
 import { isPathWithinRoot, resolveProjectFile } from './security.js';
 
@@ -18,6 +19,7 @@ import { isPathWithinRoot, resolveProjectFile } from './security.js';
  */
 
 const START_TIMEOUT_MS = 90_000;
+const CLOSE_TIMEOUT_MS = 5_000;
 const REQUEST_TIMEOUT_MS = 30_000;
 const IDLE_MS = 300_000;
 const MAX_SESSIONS = 2;
@@ -184,6 +186,8 @@ export class GdscriptLspSession {
   private files = new Map<string, FileState>();
   private queue: Promise<unknown> = Promise.resolve();
   private log = '';
+  /** Settles once the editor process has exited and released the project's files. */
+  private exit: Promise<void> = Promise.resolve();
   closed = false;
 
   private constructor(projectPath: string) {
@@ -197,7 +201,7 @@ export class GdscriptLspSession {
     try {
       await session.launch(executable);
     } catch (error) {
-      session.close();
+      await session.close();
       throw error;
     }
     return session;
@@ -220,9 +224,10 @@ export class GdscriptLspSession {
       stream.setEncoding('utf8').on('data', (chunk: string) => { this.log = (this.log + chunk).slice(-LOG_LENGTH); });
     }
     let exited = false;
+    this.exit = new Promise(resolveExit => child.once('exit', () => resolveExit()));
     child.once('exit', () => {
       exited = true;
-      this.close();
+      void this.close();
     });
     const deadline = Date.now() + START_TIMEOUT_MS;
     while (!this.socket) {
@@ -236,8 +241,8 @@ export class GdscriptLspSession {
       });
     }
     this.socket.on('data', chunk => this.receive(chunk));
-    this.socket.on('close', () => this.close());
-    this.socket.on('error', () => this.close());
+    this.socket.on('close', () => void this.close());
+    this.socket.on('error', () => void this.close());
     const result = await this.request('initialize', {
       processId: process.pid, rootUri: pathToFileURL(this.projectPath).href, capabilities: {},
     }, START_TIMEOUT_MS) as { capabilities?: Record<string, unknown> };
@@ -256,7 +261,7 @@ export class GdscriptLspSession {
       if (end < 0) return;
       const length = Number(/Content-Length: *(\d+)/i.exec(this.buffer.subarray(0, end).toString('ascii'))?.[1]);
       if (!Number.isFinite(length)) {
-        this.close();
+        void this.close();
         return;
       }
       if (this.buffer.length < end + 4 + length) return;
@@ -348,8 +353,13 @@ export class GdscriptLspSession {
     return known.mtimeMs === stat.mtimeMs && known.size === stat.size;
   }
 
-  close(): void {
-    if (this.closed) return;
+  /**
+   * Stop the editor. The returned promise settles once it has exited (at most a few seconds),
+   * since on Windows a killed process keeps the project folder open until then.
+   */
+  close(): Promise<void> {
+    const exited = Promise.race([this.exit, delay(CLOSE_TIMEOUT_MS, undefined, { ref: false })]);
+    if (this.closed) return exited;
     this.closed = true;
     for (const waiter of this.pending.values()) {
       clearTimeout(waiter.timer);
@@ -362,6 +372,7 @@ export class GdscriptLspSession {
       live.delete(this.child);
       if (live.size === 0) process.off('exit', killAll);
     }
+    return exited;
   }
 }
 
@@ -382,7 +393,8 @@ export class GdscriptLspPool {
       const outcome = await session.run(async () => {
         if (session.closed) return { retry: true as const };
         if (session.sync() === 'restart') {
-          this.drop(key, session);
+          // Two editors must not share the project's .godot folder, even briefly.
+          await this.drop(key, session);
           return { retry: true as const };
         }
         return { value: await task(session) };
@@ -403,7 +415,7 @@ export class GdscriptLspPool {
       // Close the session used longest ago.
       const settled = await Promise.all([...this.sessions].map(async ([path, entry]) => [path, await entry.catch(() => undefined)] as const));
       const [oldest] = settled.sort((a, b) => (a[1]?.lastUsed ?? 0) - (b[1]?.lastUsed ?? 0));
-      if (oldest[1]) this.drop(oldest[0], oldest[1]);
+      if (oldest[1]) void this.drop(oldest[0], oldest[1]);
       else this.sessions.delete(oldest[0]);
     }
     pending = GdscriptLspSession.start(executable, key);
@@ -413,15 +425,15 @@ export class GdscriptLspPool {
     return pending;
   }
 
-  private drop(key: string, session: GdscriptLspSession): void {
-    session.close();
+  private drop(key: string, session: GdscriptLspSession): Promise<void> {
     this.sessions.delete(key);
+    return session.close();
   }
 
   private async closeIdle(): Promise<void> {
     for (const [key, pending] of this.sessions) {
       const session = await pending.catch(() => undefined);
-      if (session && Date.now() - session.lastUsed > this.idleMs) this.drop(key, session);
+      if (session && Date.now() - session.lastUsed > this.idleMs) void this.drop(key, session);
     }
     if (this.sessions.size === 0 && this.timer) {
       clearInterval(this.timer);
@@ -434,7 +446,7 @@ export class GdscriptLspPool {
     this.timer = undefined;
     const sessions = [...this.sessions.values()];
     this.sessions.clear();
-    for (const pending of sessions) (await pending.catch(() => undefined))?.close();
+    await Promise.all(sessions.map(async pending => (await pending.catch(() => undefined))?.close()));
   }
 }
 

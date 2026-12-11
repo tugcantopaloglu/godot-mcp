@@ -1,6 +1,6 @@
-import { ChildProcess, execFile } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { ChildProcess, execFile, execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { lookupGodotApi } from '../src/godot-api.js';
@@ -92,6 +92,11 @@ describe('lookupGodotApi', () => {
     expect(args).toEqual(['--headless', '--quit', '--dump-extension-api-with-docs']);
     expect(options).toMatchObject({ timeout: 30_000, windowsHide: true });
     expect(existsSync((options as { cwd: string }).cwd)).toBe(false);
+    // Godot's settings, data and cache folders point into the dump's own directory.
+    const { cwd, env } = options as { cwd: string; env: NodeJS.ProcessEnv };
+    const profileVariables = ['APPDATA', 'LOCALAPPDATA', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', ...(process.platform === 'darwin' ? ['HOME'] : [])];
+    for (const name of profileVariables) expect(env[name], name).toMatch(new RegExp('^' + cwd.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')));
+    expect(env.PATH ?? env.Path).toBe(process.env.PATH);
     expect(results[0]).toMatchObject({
       engineVersion: 'Godot Engine v4.7.1.stable.fixture',
       totalMatches: 2,
@@ -169,6 +174,14 @@ it.skipIf(!process.env.GODOT_SMOKE_PATH)('looks up documented API symbols from t
   const configured = process.env.GODOT_SMOKE_PATH!;
   const direct = process.platform === 'win32' ? configured.replace(/_console\.exe$/i, '.exe') : configured;
   const engine = existsSync(direct) ? direct : configured;
+  // The dump regenerates the editor's documentation cache; it must not touch the one other Godot
+  // processes share, since one of them could be reading it at that moment.
+  const shortVersion = execFileSync(engine, ['--version'], { encoding: 'utf8', windowsHide: true }).trim().split('.').slice(0, 2).join('.');
+  const cacheRoot = process.platform === 'win32' ? join(process.env.LOCALAPPDATA ?? '', 'Godot')
+    : process.platform === 'darwin' ? join(homedir(), 'Library', 'Caches', 'Godot')
+    : join(process.env.XDG_CACHE_HOME || join(homedir(), '.cache'), 'godot');
+  const sharedDocCache = join(cacheRoot, `editor_doc_cache-${shortVersion}.res`);
+  const sharedBefore = statSync(sharedDocCache, { throwIfNoEntry: false })?.mtimeMs;
   const [engineVersion, node, method, property, signal, builtin] = await Promise.all([
     new Promise<string>((resolve, reject) => execFile(engine, ['--version'], { windowsHide: true }, (error, stdout) => {
       if (error) reject(error);
@@ -188,4 +201,5 @@ it.skipIf(!process.env.GODOT_SMOKE_PATH)('looks up documented API symbols from t
   expect(property.results[0]).toMatchObject({ signature: 'var position: Vector3', description: expect.any(String) });
   expect(signal.results[0]).toMatchObject({ signature: 'signal child_entered_tree(node: Node)', description: expect.any(String) });
   expect(builtin.results[0]).toMatchObject({ signature: 'func normalized() -> Vector2', description: expect.any(String) });
+  expect(statSync(sharedDocCache, { throwIfNoEntry: false })?.mtimeMs).toBe(sharedBefore);
 }, 45_000);

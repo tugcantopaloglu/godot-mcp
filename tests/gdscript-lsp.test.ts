@@ -1,12 +1,12 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, appendFileSync } from 'node:fs';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/client';
 import { GodotServer } from '../src/index.js';
 import {
-  codePointToIndex, GdscriptLspPool, indexToCodePoint, locateSymbol, queryGdscript, renameGdscriptSymbol, splitLines,
+  codePointToIndex, GdscriptLspPool, GdscriptLspSession, indexToCodePoint, locateSymbol, queryGdscript, renameGdscriptSymbol, splitLines,
 } from '../src/gdscript-lsp.js';
 
 const root = mkdtempSync(join(tmpdir(), 'godot-mcp-lsp-'));
@@ -219,5 +219,45 @@ describe.skipIf(!process.env.GODOT_SMOKE_PATH)('GDScript language server tools o
     const dir = project();
     await expect(call('gdscript_rename', { projectPath: dir, scriptPath: 'player.gd', line: 2, symbol: 'extends', newName: 'x' }))
       .rejects.toThrow(/gdscript_rename failed/);
+  }, 300_000);
+});
+
+describe.skipIf(!process.env.GODOT_SMOKE_PATH)('language server editor lifetime', () => {
+  // The server starts the engine itself, not Godot's Windows console wrapper.
+  const smoke = process.env.GODOT_SMOKE_PATH ?? '';
+  const engine = existsSync(smoke.replace(/_console\.exe$/i, '.exe')) ? smoke.replace(/_console\.exe$/i, '.exe') : smoke;
+  const exited = (session: any) => session.child.exitCode !== null || session.child.signalCode !== null;
+
+  it('closes every editor before closeAll returns, so the project can be deleted', async () => {
+    const dir = project();
+    const pool = new GdscriptLspPool();
+    const session = await pool.use(engine, dir, async open => open);
+    await pool.closeAll();
+    expect(exited(session)).toBe(true);
+    expect(() => rmSync(dir, { recursive: true })).not.toThrow();
+  }, 300_000);
+
+  it('stops the old editor before starting one for a new class_name', async () => {
+    const dir = project();
+    const pool = new GdscriptLspPool();
+    try {
+      const first = await pool.use(engine, dir, async open => open);
+      writeFileSync(join(dir, 'enemy.gd'), 'class_name Enemy\nextends Node\n');
+      let firstExitedBeforeSecond: boolean | undefined;
+      const start = GdscriptLspSession.start.bind(GdscriptLspSession);
+      const spy = vi.spyOn(GdscriptLspSession, 'start').mockImplementation((...args) => {
+        firstExitedBeforeSecond ??= exited(first);
+        return start(...args);
+      });
+      try {
+        const second = await pool.use(engine, dir, async open => open);
+        expect(second).not.toBe(first);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(firstExitedBeforeSecond).toBe(true);
+    } finally {
+      await pool.closeAll();
+    }
   }, 300_000);
 });

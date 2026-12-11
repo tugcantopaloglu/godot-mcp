@@ -94,10 +94,31 @@ async function binaryFingerprint(executable: string): Promise<string> {
   return [file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs].join(':');
 }
 
+/**
+ * The environment with Godot's settings, data and cache folders moved into `root`.
+ * Dumping the API with docs rewrites the editor's documentation cache, which the user's editor
+ * or another headless Godot run may be reading at that moment; in its own folders it cannot clash.
+ */
+function isolatedProfileEnv(root: string): NodeJS.ProcessEnv {
+  const folders: Record<string, string> = {
+    APPDATA: join(root, 'roaming'), // Windows
+    LOCALAPPDATA: join(root, 'local'),
+    XDG_CONFIG_HOME: join(root, 'config'), // Linux and BSD
+    XDG_DATA_HOME: join(root, 'data'),
+    XDG_CACHE_HOME: join(root, 'cache'),
+    ...(process.platform === 'darwin' ? { HOME: root } : {}), // macOS reads only HOME
+  };
+  const replaced = new Set(Object.keys(folders).map(name => name.toUpperCase()));
+  // Windows treats variable names case-insensitively, so drop every spelling being replaced.
+  const kept = Object.entries(process.env).filter(([name]) => !replaced.has(process.platform === 'win32' ? name.toUpperCase() : name));
+  return { ...Object.fromEntries(kept), ...folders };
+}
+
 function runDump(executable: string, cwd: string): Promise<void> {
   return new Promise((resolveDump, reject) => {
     const child = execFile(executable, ['--headless', '--quit', '--dump-extension-api-with-docs'], {
       cwd,
+      env: isolatedProfileEnv(join(cwd, 'profile')),
       windowsHide: true,
       killSignal: 'SIGKILL',
       timeout: dumpTimeoutMs,
