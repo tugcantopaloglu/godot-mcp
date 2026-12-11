@@ -10,6 +10,7 @@ export interface ToolDefinition {
   name: string;
   description: string;
   inputSchema: Record<string, any>;
+  annotations?: object;
 }
 
 export type ToolMode = 'full' | 'compact';
@@ -50,6 +51,7 @@ export const COMPACT_TOOLS: ToolDefinition[] = [
         query: { type: 'string', description: 'Words to find in op names, descriptions and domains' },
       },
     },
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   },
   {
     name: CALL_TOOL,
@@ -62,6 +64,7 @@ export const COMPACT_TOOLS: ToolDefinition[] = [
       },
       required: ['op'],
     },
+    // godot_call can run any operation, so it keeps the spec defaults, which are the most cautious hints.
   },
 ];
 

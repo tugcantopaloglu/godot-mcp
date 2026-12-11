@@ -37,6 +37,8 @@ import { runProjectTests } from './project-tests.js';
 import { diagnoseProjectScenes, MAX_SCENE_DIAGNOSTIC_PATHS, MAX_SCENE_DIAGNOSTIC_PATH_LENGTH } from './project-scene-diagnostics.js';
 import { moveProjectResource } from './resource-move.js';
 import { CALL_TOOL, CATALOG_TOOL, COMPACT_TOOLS, ToolCatalog, parseToolMode, type ToolMode } from './tool-catalog.js';
+import { annotateTools } from './tool-annotations.js';
+import { serverInstructions } from './server-instructions.js';
 
 import {
   PARAMETER_MAPPINGS,
@@ -273,6 +275,7 @@ export class GodotServer {
         capabilities: {
           tools: {},
         },
+        instructions: serverInstructions(this.toolMode),
       }
     );
 
@@ -3531,10 +3534,11 @@ export class GodotServer {
         },
       ],
     };
-    this.catalog = new ToolCatalog(definitions.tools);
+    const tools = annotateTools(definitions.tools);
+    this.catalog = new ToolCatalog(tools);
 
     this.server.setRequestHandler(ListToolsRequestSchema, async () => ({
-      tools: this.toolMode === 'compact' ? COMPACT_TOOLS : definitions.tools,
+      tools: this.toolMode === 'compact' ? COMPACT_TOOLS : tools,
     }));
 
     // Handle tool calls. The two compact tools and the operation names are accepted in both modes.

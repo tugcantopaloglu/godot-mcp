@@ -22,6 +22,8 @@ The original godot-mcp provided 20 tools for basic project management and scene 
 
 - `add_node` can place a linked scene instance with per-instance property overrides. `rename_file` can preview a move, carry its UID and update static references.
 - `get_project_diagnostics` accepts targeted scene paths. Script validation processes large projects in batches. Runtime signal waits return their arguments, and UI inspection respects parent visibility.
+- Every tool carries MCP annotations: whether it is read-only, can overwrite or delete work, is safe to repeat, or reaches other machines. Clients use them to run read-only calls in parallel and to decide what needs confirmation. Only hints that differ from the spec defaults are sent, which adds about 10 KB to the full tool list.
+- The server sends instructions with the initialize result: check APIs with `lookup_godot_api`, edit scenes with the scene tools, validate after writing scripts, and run the game before using `game_*` tools. Clients that defer tool definitions show these before any schema.
 
 ### New in 3.4
 
@@ -602,7 +604,7 @@ Create `.cursor/mcp.json` in your project:
 ## Reducing Context Use
 
 By default the server lists every operation as its own tool. That is the most direct
-setup, but the definitions alone take about 80 KB (roughly 20,000 tokens) of a client's
+setup, but the definitions alone take about 90 KB (roughly 23,000 tokens) of a client's
 context, and some clients refuse tool lists that long.
 
 ### Compact tool mode
@@ -628,7 +630,7 @@ Set `GODOT_MCP_TOOL_MODE` to `compact` to list two tools instead:
 }
 ```
 
-The two definitions take about 600 characters (roughly 150 tokens), under 1% of the
+The two definitions take about 700 characters (roughly 170 tokens), under 1% of the
 full list. The model pays for detail only when it asks for it. Listing all operation
 names costs about 700 tokens, and parameters are printed as short signatures instead
 of JSON Schema:
