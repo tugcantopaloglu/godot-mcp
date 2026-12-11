@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -33,7 +33,19 @@ script = ExtResource("1")
   return dir;
 }
 
+// On Linux, planning refuses to start without a display. Tests about everything else provide one,
+// so they also pass on a headless runner; the check itself is tested with an explicit environment.
+function withDisplay(): void {
+  beforeEach(() => {
+    if (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) vi.stubEnv('DISPLAY', ':99');
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+}
+
 describe('planMovie', () => {
+  withDisplay();
   const dir = project();
 
   it('defaults to 60 frames at 60 FPS as PNGs in a temp folder chosen later', () => {
@@ -86,6 +98,7 @@ describe('planMovie', () => {
 });
 
 describe('prepareMovieOutput', () => {
+  withDisplay();
   it('creates a temp folder when no output was given', () => {
     const plan = planMovie({ projectPath: project() }, []);
     prepareMovieOutput(plan);
@@ -212,10 +225,14 @@ describe('capture_movie over MCP', () => {
   const capture = (args: Record<string, unknown>) =>
     client.callTool({ name: 'capture_movie', arguments: args }, undefined, { timeout: 300_000 }) as Promise<{ content: any[]; isError?: boolean }>;
 
-  it('returns planning errors without starting Godot', async () => {
-    const result = await capture({ projectPath: project(), frames: 0 });
-    expect(result.isError).toBe(true);
-    expect(result.content[0].text).toMatch(/frames must be an integer/);
+  describe('without the engine', () => {
+    withDisplay();
+
+    it('returns planning errors without starting Godot', async () => {
+      const result = await capture({ projectPath: project(), frames: 0 });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toMatch(/frames must be an integer/);
+    });
   });
 
   describe.skipIf(!process.env.GODOT_SMOKE_PATH || !hasDisplay)('with the engine', () => {

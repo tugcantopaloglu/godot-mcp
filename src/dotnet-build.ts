@@ -1,5 +1,5 @@
 import { execFile } from 'child_process';
-import { readdirSync, readFileSync } from 'fs';
+import { readdirSync, readFileSync, realpathSync } from 'fs';
 import { isAbsolute, relative, resolve } from 'path';
 import { promisify } from 'util';
 
@@ -45,10 +45,26 @@ export function restoreHint(diagnostics: DotnetDiagnostic[]): string | undefined
     + 'or add a nuget.config with that source to the project.';
 }
 
-function displayPath(file: string, projectPath: string): string {
-  const absolute = isAbsolute(file) ? file : resolve(projectPath, file);
-  const location = relative(projectPath, absolute);
-  return location.startsWith('..') || isAbsolute(location) ? file : location.replace(/\\/g, '/');
+/**
+ * The forms of the project path MSBuild may report. It prints full long paths, while the path given
+ * can be a Windows 8.3 short path (GitHub's runners use C:\Users\RUNNER~1\... for TEMP) or go
+ * through a link; the native realpath resolves both.
+ */
+function projectRoots(projectPath: string): string[] {
+  try {
+    return [...new Set([projectPath, realpathSync.native(projectPath)])];
+  } catch {
+    return [projectPath];
+  }
+}
+
+function displayPath(file: string, roots: string[]): string {
+  for (const root of roots) {
+    const absolute = isAbsolute(file) ? file : resolve(root, file);
+    const location = relative(root, absolute);
+    if (!location.startsWith('..') && !isAbsolute(location)) return location.replace(/\\/g, '/');
+  }
+  return file;
 }
 
 /**
@@ -56,6 +72,7 @@ function displayPath(file: string, projectPath: string): string {
  * so identical entries are kept once. File paths inside the project become project-relative.
  */
 export function parseMsbuildDiagnostics(output: string, projectPath: string): DotnetDiagnostic[] {
+  const roots = projectRoots(projectPath);
   const seen = new Set<string>();
   const diagnostics: DotnetDiagnostic[] = [];
   for (const rawLine of output.split(/\r?\n/)) {
@@ -64,7 +81,7 @@ export function parseMsbuildDiagnostics(output: string, projectPath: string): Do
     const positioned = POSITIONED.exec(line);
     if (positioned) {
       diagnostic = {
-        file: displayPath(positioned[1], projectPath),
+        file: displayPath(positioned[1], roots),
         line: Number(positioned[2]),
         column: Number(positioned[3]),
         severity: positioned[4] as 'error' | 'warning',
@@ -76,7 +93,7 @@ export function parseMsbuildDiagnostics(output: string, projectPath: string): Do
       if (unpositioned) {
         const source = unpositioned[1];
         diagnostic = {
-          ...(source === 'MSBUILD' ? {} : { file: displayPath(source, projectPath) }),
+          ...(source === 'MSBUILD' ? {} : { file: displayPath(source, roots) }),
           severity: unpositioned[2] as 'error' | 'warning',
           ...(unpositioned[3] ? { code: unpositioned[3] } : {}),
           message: unpositioned[4],

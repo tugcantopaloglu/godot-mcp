@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/client';
@@ -44,6 +44,18 @@ describe('parseMsbuildDiagnostics', () => {
       { file: 'Lib.csproj', severity: 'error', code: 'NU1101', message: 'Unable to find package Missing.Package.' },
       { severity: 'error', code: 'MSB1009', message: 'Project file does not exist.' },
       { file: '/elsewhere/Shared.cs', line: 1, column: 2, severity: 'warning', code: 'CS8618', message: "Non-nullable field 'x' must contain a non-null value." },
+    ]);
+  });
+
+  // GitHub's Windows runners set TEMP to C:\Users\RUNNER~1\..., while MSBuild reports long paths.
+  it.skipIf(process.platform !== 'win32')('makes paths project-relative when the project is given by its 8.3 short path', () => {
+    // MSBuild prints the long form of every folder, even when TEMP itself is a short path.
+    const long = realpathSync.native(mkdtempSync(join(root, 'project-with-a-long-folder-name-')));
+    const short = execFileSync('cmd.exe', ['/d', '/c', `for %I in ("${long}") do @echo %~sI`], { encoding: 'utf8', windowsVerbatimArguments: true }).trim();
+    if (short.toLowerCase() === long.toLowerCase()) return; // This volume does not create short names.
+    const line = `${join(long, 'scripts', 'Player.cs')}(3,13): error CS0029: Cannot implicitly convert type 'string' to 'int' [${join(long, 'Lib.csproj')}]`;
+    expect(parseMsbuildDiagnostics(line, short)).toEqual([
+      { file: 'scripts/Player.cs', line: 3, column: 13, severity: 'error', code: 'CS0029', message: "Cannot implicitly convert type 'string' to 'int'" },
     ]);
   });
 });
