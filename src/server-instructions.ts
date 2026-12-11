@@ -9,7 +9,7 @@ const WORKFLOW = `Godot MCP drives Godot 4 projects. Tools take projectPath, the
 
 Work in short, verified steps:
 - Before using an engine class or method you are unsure of, check the installed engine with \`lookup_godot_api\`. Write Godot 4 APIs, not Godot 3 names (CharacterBody2D, not KinematicBody2D).
-- Edit scenes with the scene tools (\`create_scene\`, \`add_node\`, \`modify_scene_node\`) rather than writing .tscn text by hand; they keep resource IDs and UIDs valid. For several edits, \`batch_scene_operations\` runs them in one Godot launch.
+- Edit scenes with the scene tools (\`create_scene\`, \`add_node\`, \`modify_scene_node\`) rather than writing .tscn text by hand; they keep resource IDs and UIDs valid. For several edits, \`batch_scene_operations\` runs them in one Godot launch. When the scene is open in the user's Godot editor, edit it with \`editor_edit\` instead (set up once with \`editor_bridge\`), so the editor's copy stays current and Ctrl+Z undoes the change.
 - After writing GDScript, run \`validate_scripts\`; after changing C#, run \`dotnet_build\` for compiler errors. Run \`get_project_diagnostics\` for a project-wide check and \`run_project_tests\` when the project has tests.
 - To find where GDScript code is defined or used, ask \`gdscript_lsp\` instead of searching text. Rename with \`gdscript_rename\`, which previews until apply is true.
 - To see the game, start it with \`run_project\`, then use the game_* tools (\`game_screenshot\`, \`game_click\`, \`game_get_scene_tree\`); they need that running game. Read output with \`get_debug_output\` and stop with \`stop_project\`. To check motion or animation frame by frame, \`capture_movie\` records frames at a fixed frame rate.`;

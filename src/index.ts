@@ -44,6 +44,10 @@ import { diagnoseProjectScenes, MAX_SCENE_DIAGNOSTIC_PATHS, MAX_SCENE_DIAGNOSTIC
 import { moveProjectResource } from './resource-move.js';
 import { runDotnetBuild } from './dotnet-build.js';
 import { GdscriptLspPool, LSP_ACTIONS, queryGdscript, renameGdscriptSymbol } from './gdscript-lsp.js';
+import { bridgeResPath, editorBridgeStatus, installEditorPlugin, sendEditorCommand, uninstallEditorPlugin } from './editor-bridge.js';
+
+const EDITOR_ACTIONS = ['apply', 'undo', 'redo', 'open_scene', 'save_scene', 'select'];
+const MAX_EDITOR_OPERATIONS = 100;
 import { frameImage, MAX_MOVIE_FPS, MAX_MOVIE_FRAMES, MAX_RETURNED_FRAMES, planMovie, prepareMovieOutput, readMovieResult, runMovie } from './movie-capture.js';
 import { MAX_BATCH_OPERATIONS, BATCH_TOOLS, planBatch, readBatchResults } from './scene-batch.js';
 import { tmpdir } from 'os';
@@ -1027,6 +1031,68 @@ export class GodotServer {
               },
             },
             required: ['projectPath'],
+          },
+        },
+        {
+          name: 'editor_bridge',
+          description: 'Install, remove or check the editor plugin for live, undoable edits',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: { type: 'string', description: 'Godot project path' },
+              action: { type: 'string', enum: ['install', 'uninstall', 'status'], description: 'What to do with the plugin' },
+            },
+            required: ['projectPath', 'action'],
+          },
+        },
+        {
+          name: 'editor_get_state',
+          description: 'Read the open editor: scenes, the edited scene tree and the selection',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: { type: 'string', description: 'Godot project path' },
+              includeTree: { type: 'boolean', default: true, description: 'Include the node tree of the edited scene' },
+              maxNodes: { type: 'integer', minimum: 1, maximum: 2000, default: 200, description: 'Most nodes in the tree' },
+            },
+            required: ['projectPath'],
+          },
+        },
+        {
+          name: 'editor_edit',
+          description: 'Edit the scene open in the editor as one undoable step, or undo, save',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: { type: 'string', description: 'Godot project path' },
+              action: { type: 'string', enum: EDITOR_ACTIONS, description: 'apply runs operations as one undo step' },
+              operations: {
+                type: 'array',
+                minItems: 1,
+                maxItems: MAX_EDITOR_OPERATIONS,
+                description: 'For apply: the edits, in order',
+                items: {
+                  type: 'object',
+                  properties: {
+                    op: { type: 'string', enum: ['set_property', 'add_node', 'remove_node', 'rename_node'] },
+                    nodePath: { type: 'string', description: 'Node relative to the scene root; "." is the root' },
+                    parentPath: { type: 'string', description: 'add_node: parent of the new node (default ".")' },
+                    name: { type: 'string', description: 'add_node: name of the new node' },
+                    type: { type: 'string', description: 'add_node: node class to create' },
+                    instanceScenePath: { type: 'string', description: 'add_node: scene to instance instead of a type' },
+                    properties: { type: 'object', description: 'add_node: properties of the new node' },
+                    property: { type: 'string', description: 'set_property: property name' },
+                    value: { description: 'set_property: value; {x, y} for vectors, "#rrggbb" for colors' },
+                    newName: { type: 'string', description: 'rename_node: new name' },
+                  },
+                  required: ['op'],
+                },
+              },
+              actionName: { type: 'string', description: 'Name of the undo step (default "MCP edit")' },
+              scenePath: { type: 'string', description: 'Scene to open first (open_scene, apply)' },
+              nodePaths: { type: 'array', items: { type: 'string' }, description: 'For select: nodes to select' },
+            },
+            required: ['projectPath', 'action'],
           },
         },
         {
@@ -3750,6 +3816,12 @@ export class GodotServer {
     switch (name) {
       case 'launch_editor':
         return await this.handleLaunchEditor(toolArgs);
+      case 'editor_bridge':
+        return await this.handleEditorBridge(toolArgs);
+      case 'editor_get_state':
+        return await this.handleEditorGetState(toolArgs);
+      case 'editor_edit':
+        return await this.handleEditorEdit(toolArgs);
       case 'run_project':
         return await this.handleRunProject(toolArgs);
       case 'get_debug_output':
@@ -5427,6 +5499,85 @@ export class GodotServer {
       return { content: [{ type: 'text', text: JSON.stringify(report) }], ...(report.success ? {} : { isError: true }) };
     } catch (error: unknown) {
       return createErrorResponse(`batch_scene_operations failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private editorProject(args: any): string | { error: ReturnType<typeof createErrorResponse> } {
+    if (typeof args.projectPath !== 'string' || !args.projectPath) return { error: createErrorResponse('projectPath is required.') };
+    if (!existsSync(join(args.projectPath, 'project.godot'))) return { error: createErrorResponse(`Not a valid Godot project: ${args.projectPath}`) };
+    return args.projectPath;
+  }
+
+  private async handleEditorBridge(args: any) {
+    args = normalizeParameters(args || {});
+    const projectPath = this.editorProject(args);
+    if (typeof projectPath !== 'string') return projectPath.error;
+    try {
+      let result;
+      if (args.action === 'install') result = installEditorPlugin(projectPath, join(dirname(this.operationsScriptPath), 'editor_plugin'));
+      else if (args.action === 'uninstall') result = uninstallEditorPlugin(projectPath);
+      else if (args.action === 'status') result = await editorBridgeStatus(projectPath);
+      else return createErrorResponse('action must be install, uninstall or status.');
+      return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+    } catch (error: unknown) {
+      return createErrorResponse(`editor_bridge failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private async handleEditorGetState(args: any) {
+    args = normalizeParameters(args || {});
+    const projectPath = this.editorProject(args);
+    if (typeof projectPath !== 'string') return projectPath.error;
+    if (args.includeTree !== undefined && typeof args.includeTree !== 'boolean') return createErrorResponse('includeTree must be true or false.');
+    const maxNodes = args.maxNodes ?? 200;
+    if (!Number.isInteger(maxNodes) || maxNodes < 1 || maxNodes > 2000) return createErrorResponse('maxNodes must be an integer from 1 to 2000.');
+    try {
+      const state = await sendEditorCommand(projectPath, 'get_state', { includeTree: args.includeTree ?? true, maxNodes });
+      return { content: [{ type: 'text', text: JSON.stringify(state) }] };
+    } catch (error: unknown) {
+      return createErrorResponse(`editor_get_state failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private async handleEditorEdit(args: any) {
+    args = normalizeParameters(args || {});
+    const projectPath = this.editorProject(args);
+    if (typeof projectPath !== 'string') return projectPath.error;
+    if (!EDITOR_ACTIONS.includes(args.action)) return createErrorResponse(`action must be one of ${EDITOR_ACTIONS.join(', ')}.`);
+    try {
+      const scenePath = args.scenePath === undefined ? undefined : bridgeResPath(projectPath, args.scenePath, 'scenePath');
+      let result: unknown;
+      switch (args.action) {
+        case 'open_scene':
+          if (!scenePath) return createErrorResponse('open_scene needs scenePath.');
+          result = await sendEditorCommand(projectPath, 'open_scene', { scenePath });
+          break;
+        case 'apply': {
+          const operations = args.operations;
+          if (!Array.isArray(operations) || operations.length < 1 || operations.length > MAX_EDITOR_OPERATIONS) {
+            return createErrorResponse(`apply needs 1 to ${MAX_EDITOR_OPERATIONS} operations.`);
+          }
+          const prepared = operations.map((operation: any, index: number) => {
+            if (!operation || typeof operation !== 'object' || Array.isArray(operation)) throw new Error(`operations[${index}] must be an object.`);
+            return operation.instanceScenePath === undefined ? operation
+              : { ...operation, instanceScenePath: bridgeResPath(projectPath, operation.instanceScenePath, `operations[${index}].instanceScenePath`) };
+          });
+          if (scenePath) await sendEditorCommand(projectPath, 'open_scene', { scenePath });
+          result = await sendEditorCommand(projectPath, 'apply', { operations: prepared, ...(args.actionName ? { actionName: String(args.actionName) } : {}) });
+          break;
+        }
+        case 'select':
+          if (!Array.isArray(args.nodePaths) || !args.nodePaths.every((path: unknown) => typeof path === 'string')) {
+            return createErrorResponse('select needs nodePaths, an array of node paths.');
+          }
+          result = await sendEditorCommand(projectPath, 'select', { nodePaths: args.nodePaths });
+          break;
+        default:
+          result = await sendEditorCommand(projectPath, args.action, {});
+      }
+      return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+    } catch (error: unknown) {
+      return createErrorResponse(`editor_edit failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 

@@ -27,7 +27,7 @@ export const SPEC_DEFAULTS: ToolAnnotations = {
 export const READ_ONLY: ReadonlySet<string> = new Set([
   'get_debug_output', 'get_godot_version', 'lookup_godot_api', 'list_projects', 'get_project_info', 'get_uid',
   'read_scene', 'read_project_settings', 'search_project_text', 'list_project_files', 'read_file',
-  'validate_script', 'validate_scripts', 'gdscript_lsp',
+  'validate_script', 'validate_scripts', 'gdscript_lsp', 'editor_get_state',
   'game_screenshot', 'game_get_ui', 'game_get_scene_tree', 'game_get_property', 'game_get_node_info',
   'game_performance', 'game_wait', 'game_get_nodes_in_group', 'game_find_nodes_by_class', 'game_get_errors',
   'game_get_logs', 'game_get_camera', 'game_raycast', 'game_get_audio', 'game_navigate_path', 'game_input_state',
@@ -47,7 +47,7 @@ export const DESTRUCTIVE: ReadonlySet<string> = new Set([
   'create_csharp_script', 'manage_autoloads', 'manage_input_map', 'manage_export_presets', 'export_project',
   'rename_file', 'manage_resource', 'create_script', 'manage_scene_signals', 'manage_layers', 'manage_plugins',
   'manage_shader', 'manage_theme_resource', 'set_main_scene', 'manage_scene_structure', 'manage_translations',
-  'manage_ci_pipeline', 'manage_docker_export', 'batch_scene_operations', 'gdscript_rename',
+  'manage_ci_pipeline', 'manage_docker_export', 'batch_scene_operations', 'gdscript_rename', 'editor_bridge', 'editor_edit',
   // Runtime tools that can write files, run arbitrary code or send requests to other machines.
   'game_eval', 'game_resource', 'game_serialize_state', 'game_script', 'game_remove_node', 'game_http_request',
   'game_websocket', 'game_multiplayer', 'game_rpc',

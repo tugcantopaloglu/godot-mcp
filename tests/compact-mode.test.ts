@@ -61,7 +61,7 @@ describe('compact tool mode over MCP', () => {
     const compactTools = (await compact.listTools()).tools;
     const fullTools = (await full.listTools()).tools;
     expect(compactTools.map(tool => tool.name)).toEqual(['godot_catalog', 'godot_call']);
-    expect(fullTools).toHaveLength(167);
+    expect(fullTools).toHaveLength(170);
     const size = (tools: unknown) => JSON.stringify(tools).length;
     expect(size(compactTools)).toBeLessThan(700);
     expect(size(compactTools) / size(fullTools)).toBeLessThan(0.01);

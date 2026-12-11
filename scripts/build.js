@@ -39,6 +39,12 @@ try {
     );
   }
 
+  // The editor bridge addon that editor_bridge installs into projects.
+  fs.copySync(
+    path.join(__dirname, '..', 'src', 'scripts', 'editor_plugin'),
+    path.join(__dirname, '..', 'build', 'scripts', 'editor_plugin'),
+  );
+
   console.log('Successfully copied scripts to build/scripts');
 } catch (error) {
   console.error('Error copying scripts:', error);

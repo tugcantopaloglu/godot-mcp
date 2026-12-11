@@ -8,7 +8,7 @@
 [![](https://img.shields.io/badge/TypeScript-3178C6?style=flat&logo=typescript&logoColor=white 'TypeScript')](https://www.typescriptlang.org/)
 [![](https://img.shields.io/badge/License-MIT-red.svg 'MIT License')](https://opensource.org/licenses/MIT)
 
-A comprehensive [Model Context Protocol](https://modelcontextprotocol.io/introduction) (MCP) server that gives AI assistants **full control** over the Godot game engine. **167 tools** spanning networking, 3D/2D rendering, UI controls, audio effects, animation trees, file I/O, runtime code execution, property inspection, scene manipulation, signal management, physics, project creation, and more.
+A comprehensive [Model Context Protocol](https://modelcontextprotocol.io/introduction) (MCP) server that gives AI assistants **full control** over the Godot game engine. **170 tools** spanning networking, 3D/2D rendering, UI controls, audio effects, animation trees, file I/O, runtime code execution, property inspection, scene manipulation, signal management, physics, project creation, and more.
 
 ## Acknowledgments
 
@@ -16,7 +16,7 @@ This project is built upon and extends [godot-mcp](https://github.com/Coding-Sol
 
 ## What's New (Improvements Over Original)
 
-The original godot-mcp provided 20 tools for basic project management and scene creation. This fork extends it to **167 tools** with the following major additions:
+The original godot-mcp provided 20 tools for basic project management and scene creation. This fork extends it to **170 tools** with the following major additions:
 
 ### Unreleased
 
@@ -27,6 +27,7 @@ The original godot-mcp provided 20 tools for basic project management and scene 
 - `batch_scene_operations` runs up to 50 scene and resource edits in one Godot launch instead of one launch each. Each edit sees the files written by the ones before it, so a batch can create a scene and then instance it elsewhere. All entries are checked before Godot starts, and the result reports each edit as `ok`, `failed` or `not_run`.
 - `capture_movie` records a run with Godot's Movie Maker at a fixed frame rate, so game time follows the frame count instead of the machine's speed. It writes a PNG per frame (plus a WAV of the audio) or an MJPEG `.avi`, and returns a few frames as images. See [Recording frames](#recording-frames).
 - `gdscript_lsp` asks Godot's GDScript language server for a symbol's definition, references or hover documentation, or a script's outline. `gdscript_rename` renames a symbol in every script that uses it, previewing the edits until `apply` is true and listing mentions the language server could not resolve. See [GDScript code intelligence](#gdscript-code-intelligence).
+- `editor_bridge`, `editor_get_state` and `editor_edit` edit the scene open in the Godot editor through an optional editor plugin. Each call is one undo step, so the editor never holds a stale copy and Ctrl+Z undoes the change. See [Editing in the open editor](#editing-in-the-open-editor).
 - MCP prompts for common workflows (`implement_feature`, `fix_errors`, `review_scene`, `rename_symbol`, `check_motion`) and resources for the workflow guide and engine class references (`godot://api/{className}`, with class name completion). See [Prompts and Resources](#prompts-and-resources).
 - The server sends instructions with the initialize result: check APIs with `lookup_godot_api`, edit scenes with the scene tools, validate after writing scripts, and run the game before using `game_*` tools. Clients that defer tool definitions show these before any schema.
 
@@ -255,12 +256,15 @@ For local exports, install the export templates matching your engine in Godot's
 - **PackedArray serialization** - Proper JSON arrays instead of string fallback
 - **Graceful error handling** - Scene read fallback to raw .tscn text on missing dependencies
 
-## All 167 Tools
+## All 170 Tools
 
-### Project Management (10 tools)
+### Project Management (13 tools)
 | Tool | Description |
 |------|-------------|
 | `launch_editor` | Launch Godot editor for a project |
+| `editor_bridge` | Install, remove or check the editor plugin that makes live, undoable edits |
+| `editor_get_state` | Read the open editor: open scenes, the edited scene's node tree and the selection |
+| `editor_edit` | Edit the scene open in the editor as one undo step, or undo, redo, open, save and select |
 | `run_project` | Run a Godot project, capture output, and optionally wait for the bridge |
 | `stop_project` | Stop the running project |
 | `capture_movie` | Record frames of a run at a fixed frame rate as PNGs or `.avi` |
@@ -826,6 +830,38 @@ and how dependencies resolved by path, UID or fallback path. Use `failedCount`,
 `skippedCount` and each result's `truncated` flag to interpret coverage. The scene
 check reads packed scenes without starting gameplay. Godot can execute script
 static initializers while loading resources.
+
+### Editing in the open editor
+
+The headless scene tools write `.tscn` files on disk. When the same scene is open in
+the Godot editor, the editor keeps its own copy, does not show the change, and can
+write over it on the next save. The editor bridge avoids this: it is a small editor
+plugin that applies edits inside the running editor, through its undo history.
+
+1. `editor_bridge` with `action: "install"` copies the plugin to
+   `res://addons/godot_mcp_editor/` and enables it in `project.godot`. An editor that
+   is already open loads it after Project > Reload Current Project.
+2. While the editor runs, the plugin listens on a loopback port. It writes the port and
+   a random token to `.godot/mcp_editor_bridge.json`, and answers only requests that
+   carry the token. `editor_bridge` with `action: "status"` reports whether it is running.
+3. `editor_get_state` returns the open scenes, the edited scene, its node tree (nodes
+   inside instanced scenes are left out, as in the Scene dock) and the selection.
+4. `editor_edit` with `action: "apply"` runs `operations` on the edited scene, or on
+   `scenePath` after opening it, as one undo step named by `actionName`:
+   - `add_node` with `name`, `parentPath` (default the root), and `type` or `instanceScenePath`, plus optional `properties`
+   - `set_property` with `nodePath`, `property` and `value`
+   - `rename_node` with `nodePath` and `newName`
+   - `remove_node` with `nodePath`
+
+   Node paths are relative to the scene root, and later operations can use nodes that
+   earlier ones added or renamed. Every operation is checked before anything changes,
+   so a failed check leaves the scene as it was. Values follow the headless tools:
+   `{ "x": 1, "y": 2 }` for vectors, `"#ff0000"` for colors, `res://` paths for
+   resources, or Godot syntax such as `"Vector2(1, 2)"`. Other actions are `undo`,
+   `redo`, `open_scene`, `save_scene` and `select` (with `nodePaths`). Edits stay
+   unsaved until `save_scene` or a save in the editor, as with edits made by hand.
+
+`editor_bridge` with `action: "uninstall"` disables the plugin and removes its files.
 
 ### Recording frames
 
