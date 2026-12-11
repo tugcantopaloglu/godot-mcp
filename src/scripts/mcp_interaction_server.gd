@@ -18,6 +18,9 @@ var _held_keys: Dictionary = {}
 func _ready() -> void:
 	# Ensure MCP server keeps processing even when game is paused
 	process_mode = Node.PROCESS_MODE_ALWAYS
+	# capture_movie runs the game beside any run_project game and needs no bridge.
+	if OS.get_environment("GODOT_MCP_BRIDGE") == "off":
+		return
 	_init_key_map()
 	var port: int = DEFAULT_PORT
 	if OS.has_environment("GODOT_MCP_PORT"):

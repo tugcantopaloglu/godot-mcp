@@ -6,7 +6,7 @@ import { fileURLToPath } from 'url';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 const ALL_TOOL_NAMES = [
-  'launch_editor', 'run_project', 'get_debug_output', 'stop_project',
+  'launch_editor', 'run_project', 'get_debug_output', 'stop_project', 'capture_movie',
   'get_godot_version', 'import_project_assets', 'list_projects', 'get_project_info', 'create_scene',
   'lookup_godot_api', 'run_project_tests', 'get_project_diagnostics',
   'add_node', 'load_sprite', 'export_mesh_library', 'save_scene',
@@ -72,8 +72,8 @@ beforeAll(() => {
 });
 
 describe('Tool definitions', () => {
-  it('defines exactly 164 tools', () => {
-    expect(ALL_TOOL_NAMES).toHaveLength(164);
+  it('defines exactly 165 tools', () => {
+    expect(ALL_TOOL_NAMES).toHaveLength(165);
   });
 
   it('all tool names are unique', () => {

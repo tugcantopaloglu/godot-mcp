@@ -8,7 +8,7 @@
 [![](https://img.shields.io/badge/TypeScript-3178C6?style=flat&logo=typescript&logoColor=white 'TypeScript')](https://www.typescriptlang.org/)
 [![](https://img.shields.io/badge/License-MIT-red.svg 'MIT License')](https://opensource.org/licenses/MIT)
 
-A comprehensive [Model Context Protocol](https://modelcontextprotocol.io/introduction) (MCP) server that gives AI assistants **full control** over the Godot game engine. **164 tools** spanning networking, 3D/2D rendering, UI controls, audio effects, animation trees, file I/O, runtime code execution, property inspection, scene manipulation, signal management, physics, project creation, and more.
+A comprehensive [Model Context Protocol](https://modelcontextprotocol.io/introduction) (MCP) server that gives AI assistants **full control** over the Godot game engine. **165 tools** spanning networking, 3D/2D rendering, UI controls, audio effects, animation trees, file I/O, runtime code execution, property inspection, scene manipulation, signal management, physics, project creation, and more.
 
 ## Acknowledgments
 
@@ -16,7 +16,7 @@ This project is built upon and extends [godot-mcp](https://github.com/Coding-Sol
 
 ## What's New (Improvements Over Original)
 
-The original godot-mcp provided 20 tools for basic project management and scene creation. This fork extends it to **164 tools** with the following major additions:
+The original godot-mcp provided 20 tools for basic project management and scene creation. This fork extends it to **165 tools** with the following major additions:
 
 ### Unreleased
 
@@ -25,6 +25,7 @@ The original godot-mcp provided 20 tools for basic project management and scene 
 - Every tool carries MCP annotations: whether it is read-only, can overwrite or delete work, is safe to repeat, or reaches other machines. Clients use them to run read-only calls in parallel and to decide what needs confirmation. Only hints that differ from the spec defaults are sent, which adds about 10 KB to the full tool list.
 - `dotnet_build` builds a C# project with the .NET SDK and returns compiler errors and warnings with file, line, column and code. It names a missing SDK before running MSBuild.
 - `batch_scene_operations` runs up to 50 scene and resource edits in one Godot launch instead of one launch each. Each edit sees the files written by the ones before it, so a batch can create a scene and then instance it elsewhere. All entries are checked before Godot starts, and the result reports each edit as `ok`, `failed` or `not_run`.
+- `capture_movie` records a run with Godot's Movie Maker at a fixed frame rate, so game time follows the frame count instead of the machine's speed. It writes a PNG per frame (plus a WAV of the audio) or an MJPEG `.avi`, and returns a few frames as images. See [Recording frames](#recording-frames).
 - The server sends instructions with the initialize result: check APIs with `lookup_godot_api`, edit scenes with the scene tools, validate after writing scripts, and run the game before using `game_*` tools. Clients that defer tool definitions show these before any schema.
 
 ### New in 3.4
@@ -250,14 +251,15 @@ For local exports, install the export templates matching your engine in Godot's
 - **PackedArray serialization** - Proper JSON arrays instead of string fallback
 - **Graceful error handling** - Scene read fallback to raw .tscn text on missing dependencies
 
-## All 164 Tools
+## All 165 Tools
 
-### Project Management (9 tools)
+### Project Management (10 tools)
 | Tool | Description |
 |------|-------------|
 | `launch_editor` | Launch Godot editor for a project |
 | `run_project` | Run a Godot project, capture output, and optionally wait for the bridge |
 | `stop_project` | Stop the running project |
+| `capture_movie` | Record frames of a run at a fixed frame rate as PNGs or `.avi` |
 | `get_debug_output` | Get new console output and errors since the last call |
 | `get_godot_version` | Get installed Godot version |
 | `import_project_assets` | Run a headless Godot editor import and refresh the project cache |
@@ -798,6 +800,30 @@ and how dependencies resolved by path, UID or fallback path. Use `failedCount`,
 check reads packed scenes without starting gameplay. Godot can execute script
 static initializers while loading resources.
 
+### Recording frames
+
+`capture_movie` runs the main scene, or `scenePath`, with Godot's Movie Maker for
+`frames` frames (default 60, at most 3,600) at `fps` frames per second of game time
+(default 60). Each frame advances game time by a fixed step, however long it takes
+to render, so a capture of the same scene comes out the same on a fast or slow
+machine. Godot may adjust the first few steps slightly while its timer settles.
+
+By default the frames go to a new temporary folder as `frame00000000.png`,
+`frame00000001.png` and so on, with the audio in `frame.wav`. Pass `outputPath`
+ending in `.png` to choose the folder and file prefix, or in `.avi` for one MJPEG
+video. A relative path is inside the project. A capture never writes over an
+earlier one. A folder it creates inside the project gets a `.gdignore` file so the
+editor does not import the frames. The result reports `framesWritten`, `firstFrame`,
+`lastFrame`, `audioPath` and the frame size, and `returnFrames` (default 3, at most
+8) PNG frames come back as images, spread from the first frame to the last.
+
+Frames have the project's window size, set by `display/window/size/viewport_width`
+and `viewport_height` or the window size override settings. Movie Maker needs a
+GPU renderer: Godot 4.8 crashes on the first frame under `--headless`, so the game
+runs in a window, which starts hidden on Windows. On Linux without a display the
+tool refuses to start; run the MCP server under `xvfb-run` there. The capture
+runs apart from `run_project` and does not open the interaction bridge.
+
 ### Testing and API lookup
 
 Install GUT or gdUnit4 in the Godot project, then call `run_project_tests` with
@@ -829,6 +855,8 @@ boundary checks, symbolic link escapes, project scaffolding, schema validation
 and cursor pagination. Set `GODOT_SMOKE_PATH` to the full path of a Godot 4.4+
 executable to enable the live integration tests. They create temporary projects,
 edit scenes and resources, and run a headless game through the stdio server.
+The `capture_movie` integration tests also need a display, so they are skipped
+on Linux when neither `DISPLAY` nor `WAYLAND_DISPLAY` is set.
 
 ## Architecture
 

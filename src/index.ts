@@ -37,6 +37,7 @@ import { runProjectTests } from './project-tests.js';
 import { diagnoseProjectScenes, MAX_SCENE_DIAGNOSTIC_PATHS, MAX_SCENE_DIAGNOSTIC_PATH_LENGTH } from './project-scene-diagnostics.js';
 import { moveProjectResource } from './resource-move.js';
 import { runDotnetBuild } from './dotnet-build.js';
+import { frameImage, MAX_MOVIE_FPS, MAX_MOVIE_FRAMES, MAX_RETURNED_FRAMES, planMovie, prepareMovieOutput, readMovieResult, runMovie } from './movie-capture.js';
 import { MAX_BATCH_OPERATIONS, BATCH_TOOLS, planBatch, readBatchResults } from './scene-batch.js';
 import { tmpdir } from 'os';
 import { CALL_TOOL, CATALOG_TOOL, COMPACT_TOOLS, ToolCatalog, parseToolMode, type ToolMode } from './tool-catalog.js';
@@ -1057,6 +1058,22 @@ export class GodotServer {
             type: 'object',
             properties: {},
             required: [],
+          },
+        },
+        {
+          name: 'capture_movie',
+          description: 'Record frames of the game at a fixed frame rate with Movie Maker',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: { type: 'string', description: 'Godot project path' },
+              scenePath: { type: 'string', description: 'Scene to run (default: the main scene)' },
+              frames: { type: 'integer', minimum: 1, maximum: MAX_MOVIE_FRAMES, default: 60, description: 'Frames to record' },
+              fps: { type: 'integer', minimum: 1, maximum: MAX_MOVIE_FPS, default: 60, description: 'Frames per second of game time' },
+              outputPath: { type: 'string', description: '.png for a PNG per frame, or .avi (default: a new temp folder)' },
+              returnFrames: { type: 'integer', minimum: 0, maximum: MAX_RETURNED_FRAMES, default: 3, description: 'PNG frames to return as images, first to last' },
+            },
+            required: ['projectPath'],
           },
         },
         {
@@ -3667,6 +3684,8 @@ export class GodotServer {
         return await this.handleGetDebugOutput(toolArgs);
       case 'stop_project':
         return await this.handleStopProject();
+      case 'capture_movie':
+        return await this.handleCaptureMovie(toolArgs);
       case 'get_godot_version':
         return await this.handleGetGodotVersion();
       case 'lookup_godot_api':
@@ -5332,6 +5351,29 @@ export class GodotServer {
       return { content: [{ type: 'text', text: JSON.stringify(report) }], ...(report.success ? {} : { isError: true }) };
     } catch (error: unknown) {
       return createErrorResponse(`batch_scene_operations failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private async handleCaptureMovie(args: any) {
+    args = normalizeParameters(args || {});
+    let plan;
+    try {
+      plan = planMovie(args, ALLOWED_PROJECT_ROOTS);
+    } catch (error: unknown) {
+      return createErrorResponse(error instanceof Error ? error.message : String(error));
+    }
+    try {
+      if (!this.godotPath) await this.detectGodotPath();
+      if (!this.godotPath) return createErrorResponse('Could not find a valid Godot executable path.');
+      prepareMovieOutput(plan);
+      const { result, returned } = readMovieResult(plan, await runMovie(this.engineExecutable(), plan));
+      const content: ({ type: 'text'; text: string } | ReturnType<typeof frameImage>)[] = [{ type: 'text', text: JSON.stringify(result) }];
+      for (const frame of returned) {
+        content.push({ type: 'text', text: `Frame ${frame.index} (${(frame.index / plan.fps).toFixed(3)} s)` }, frameImage(frame));
+      }
+      return { content, ...(result.success ? {} : { isError: true }) };
+    } catch (error: unknown) {
+      return createErrorResponse(`capture_movie failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 

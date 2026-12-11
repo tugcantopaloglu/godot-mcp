@@ -36,7 +36,7 @@ export const READ_ONLY: ReadonlySet<string> = new Set([
 
 /** Tools that create things or start processes but never overwrite or delete existing work. */
 export const ADDITIVE: ReadonlySet<string> = new Set([
-  'launch_editor', 'run_project', 'stop_project', 'import_project_assets', 'run_project_tests',
+  'launch_editor', 'run_project', 'stop_project', 'capture_movie', 'import_project_assets', 'run_project_tests',
   'get_project_diagnostics', 'create_project', 'create_directory', 'add_node', 'dotnet_build',
 ]);
 
