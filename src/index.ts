@@ -44,7 +44,7 @@ import { diagnoseProjectScenes, MAX_SCENE_DIAGNOSTIC_PATHS, MAX_SCENE_DIAGNOSTIC
 import { moveProjectResource } from './resource-move.js';
 import { runDotnetBuild } from './dotnet-build.js';
 import { GdscriptLspPool, LSP_ACTIONS, queryGdscript, renameGdscriptSymbol } from './gdscript-lsp.js';
-import { bridgeResPath, editorBridgeStatus, installEditorPlugin, sendEditorCommand, uninstallEditorPlugin } from './editor-bridge.js';
+import { addonName, addonPluginCfg, bridgeResPath, editorBridgeStatus, enabledEditorPlugins, installEditorPlugin, removeLegacyPluginSetting, sendEditorCommand, setEditorPluginEnabled, uninstallEditorPlugin } from './editor-bridge.js';
 
 const EDITOR_ACTIONS = ['apply', 'undo', 'redo', 'open_scene', 'save_scene', 'select'];
 const MAX_EDITOR_OPERATIONS = 100;
@@ -3409,7 +3409,7 @@ export class GodotServer {
             properties: {
               projectPath: { type: 'string', description: 'Godot project path' },
               action: { type: 'string', description: 'Action: list, enable, disable' },
-              pluginName: { type: 'string', description: 'Plugin name' },
+              pluginName: { type: 'string', description: 'Addon folder name under addons/' },
             },
             required: ['projectPath', 'action'],
           },
@@ -7383,36 +7383,32 @@ export class GodotServer {
     const projectFile = join(args.projectPath, 'project.godot');
     if (!existsSync(projectFile)) return createErrorResponse(`Not a valid Godot project: ${args.projectPath}`);
     try {
-      let content = readFileSync(projectFile, 'utf8');
+      const config = readFileSync(projectFile, 'utf8');
+      const addonsDir = join(args.projectPath, 'addons');
       if (args.action === 'list') {
-        const pluginRegex = /(\w+)\/enabled=true/g;
-        const plugins: string[] = [];
-        let match;
-        while ((match = pluginRegex.exec(content)) !== null) {
-          plugins.push(match[1]);
-        }
-        const addonsDir = join(args.projectPath, 'addons');
-        const available: string[] = [];
-        if (existsSync(addonsDir)) {
-          const entries = readdirSync(addonsDir, { withFileTypes: true });
-          for (const e of entries) {
-            if (e.isDirectory()) available.push(e.name);
-          }
-        }
-        return { content: [{ type: 'text', text: JSON.stringify({ enabled: plugins, available }) }] };
+        const available = existsSync(addonsDir)
+          ? readdirSync(addonsDir, { withFileTypes: true })
+            .filter(entry => entry.isDirectory() && existsSync(join(addonsDir, entry.name, 'plugin.cfg')))
+            .map(entry => entry.name).sort()
+          : [];
+        const enabled = enabledEditorPlugins(config).map(addonName);
+        return { content: [{ type: 'text', text: JSON.stringify({ enabled, available }) }] };
       } else if (args.action === 'enable' || args.action === 'disable') {
         if (!args.pluginName) return createErrorResponse('pluginName is required.');
-        const key = `${args.pluginName}/enabled`;
-        const val = args.action === 'enable' ? 'true' : 'false';
-        const existingRegex = new RegExp(`${args.pluginName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\/enabled=\\w+`);
-        if (existingRegex.test(content)) {
-          content = content.replace(existingRegex, `${key}=${val}`);
-        } else {
-          if (!content.includes('[editor_plugins]')) content += '\n[editor_plugins]\n';
-          content = content.replace('[editor_plugins]', `[editor_plugins]\n${key}=${val}`);
+        const pluginName = String(args.pluginName);
+        const pluginCfg = addonPluginCfg(pluginName);
+        const enable = args.action === 'enable';
+        if (enable && !existsSync(join(addonsDir, pluginName, 'plugin.cfg'))) {
+          return createErrorResponse(`No plugin.cfg in addons/${pluginName}. Install the addon first.`);
         }
-        writeFileSync(projectFile, content, 'utf8');
-        return { content: [{ type: 'text', text: `Plugin ${args.pluginName} ${args.action}d.` }] };
+        const updated = setEditorPluginEnabled(removeLegacyPluginSetting(config, pluginName), pluginCfg, enable);
+        if (updated !== config) writeConfigFile(projectFile, updated);
+        return {
+          content: [{
+            type: 'text',
+            text: `Plugin ${pluginName} ${args.action}d (${pluginCfg}). An open editor applies this after Project > Reload Current Project.`,
+          }],
+        };
       }
       return createErrorResponse(`Unknown action: ${args.action}`);
     } catch (error: any) {

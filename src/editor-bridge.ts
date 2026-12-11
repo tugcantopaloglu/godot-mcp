@@ -56,6 +56,25 @@ export function setEditorPluginEnabled(config: string, pluginCfg: string, enable
   return `${base}${newline}[editor_plugins]${newline}${newline}enabled=${value}${newline}`;
 }
 
+const ADDON_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
+
+/** The res:// path of an addon's plugin.cfg, from its folder name under addons/. */
+export function addonPluginCfg(pluginName: string): string {
+  if (!ADDON_NAME.test(pluginName)) throw new Error(`pluginName must be a folder name under addons/: ${pluginName}`);
+  return `res://addons/${pluginName}/plugin.cfg`;
+}
+
+/** The addon folder name for a res://addons/<name>/plugin.cfg path, or the path itself. */
+export function addonName(pluginCfg: string): string {
+  return /^res:\/\/addons\/([^/]+)\/plugin\.cfg$/.exec(pluginCfg)?.[1] ?? pluginCfg;
+}
+
+/** project.godot text without the "<name>/enabled=" line older manage_plugins versions wrote. */
+export function removeLegacyPluginSetting(config: string, pluginName: string): string {
+  const setting = configSections(config).find(section => section.name === 'editor_plugins')?.settings.get(`${pluginName}/enabled`);
+  return setting ? config.slice(0, setting.start) + config.slice(setting.end) : config;
+}
+
 export interface BridgeInfo {
   protocol: number;
   port: number;
