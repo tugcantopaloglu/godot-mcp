@@ -36,6 +36,7 @@ import { lookupGodotApi } from './godot-api.js';
 import { runProjectTests } from './project-tests.js';
 import { diagnoseProjectScenes, MAX_SCENE_DIAGNOSTIC_PATHS, MAX_SCENE_DIAGNOSTIC_PATH_LENGTH } from './project-scene-diagnostics.js';
 import { moveProjectResource } from './resource-move.js';
+import { runDotnetBuild } from './dotnet-build.js';
 import { CALL_TOOL, CATALOG_TOOL, COMPACT_TOOLS, ToolCatalog, parseToolMode, type ToolMode } from './tool-catalog.js';
 import { annotateTools } from './tool-annotations.js';
 import { serverInstructions } from './server-instructions.js';
@@ -1101,6 +1102,20 @@ export class GodotServer {
                 type: 'string',
                 description: 'Godot project path',
               },
+            },
+            required: ['projectPath'],
+          },
+        },
+        {
+          name: 'dotnet_build',
+          description: 'Build a Godot C# project with dotnet and return compiler errors as data',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectPath: { type: 'string', description: 'Godot project path' },
+              buildFile: { type: 'string', description: 'Solution or .csproj to build, relative to the project (default: auto-detect)' },
+              configuration: { type: 'string', enum: ['Debug', 'ExportDebug', 'ExportRelease'], default: 'Debug', description: 'Godot build configuration' },
+              maxDiagnostics: { type: 'integer', minimum: 1, maximum: 500, default: 100, description: 'Most diagnostics to return, errors first' },
             },
             required: ['projectPath'],
           },
@@ -3593,6 +3608,8 @@ export class GodotServer {
         return await this.handleLookupGodotApi(toolArgs);
       case 'run_project_tests':
         return await this.handleRunProjectTests(toolArgs);
+      case 'dotnet_build':
+        return await this.handleDotnetBuild(toolArgs);
       case 'get_project_diagnostics':
         return await this.handleGetProjectDiagnostics(toolArgs);
       case 'list_projects':
@@ -5222,6 +5239,34 @@ export class GodotServer {
       return { content: [{ type: 'text', text: JSON.stringify(result) }] };
     } catch (error) {
       return createErrorResponse(`Godot API lookup failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private async handleDotnetBuild(args: any) {
+    args = normalizeParameters(args || {});
+    if (typeof args.projectPath !== 'string' || !args.projectPath) return createErrorResponse('projectPath is required.');
+    if (!existsSync(join(args.projectPath, 'project.godot'))) return createErrorResponse(`Not a valid Godot project: ${args.projectPath}`);
+    if (args.buildFile !== undefined && (typeof args.buildFile !== 'string' || !/\.(?:slnx?|csproj)$/i.test(args.buildFile))) {
+      return createErrorResponse('buildFile must be a .sln, .slnx or .csproj file.');
+    }
+    if (args.configuration !== undefined && !['Debug', 'ExportDebug', 'ExportRelease'].includes(args.configuration)) {
+      return createErrorResponse('configuration must be Debug, ExportDebug or ExportRelease.');
+    }
+    const maxDiagnostics = args.maxDiagnostics ?? 100;
+    if (!Number.isInteger(maxDiagnostics) || maxDiagnostics < 1 || maxDiagnostics > 500) {
+      return createErrorResponse('maxDiagnostics must be an integer from 1 to 500.');
+    }
+    try {
+      const result = await runDotnetBuild({
+        projectPath: args.projectPath,
+        buildFile: args.buildFile?.replace(/^res:\/\//, ''),
+        configuration: args.configuration,
+        dotnetPath: process.env.DOTNET_PATH,
+        maxDiagnostics,
+      });
+      return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+    } catch (error: unknown) {
+      return createErrorResponse(`dotnet_build failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 

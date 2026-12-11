@@ -35,7 +35,7 @@ export function validateToolPaths(args: Record<string, unknown>, roots: string[]
   if (typeof args.projectPath !== 'string') return null;
   const projectPath = args.projectPath;
   if (!isPathWithinRoot(join(projectPath, 'project.godot'), projectPath)) return 'project.godot is outside the project directory.';
-  const keys = ['filePath', 'newPath', 'directoryPath', 'scriptPath', 'resourcePath', 'texturePath', 'scenePath', 'instanceScenePath', 'shaderPath', 'translationPath', 'scene', 'subdirectory'];
+  const keys = ['filePath', 'newPath', 'directoryPath', 'scriptPath', 'resourcePath', 'texturePath', 'scenePath', 'instanceScenePath', 'shaderPath', 'translationPath', 'scene', 'subdirectory', 'buildFile'];
   for (const key of keys) {
     if (args[key] === undefined || args[key] === '') continue;
     if (typeof args[key] !== 'string') return `Invalid ${key}.`;

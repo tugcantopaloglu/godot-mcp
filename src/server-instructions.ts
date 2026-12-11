@@ -10,7 +10,7 @@ const WORKFLOW = `Godot MCP drives Godot 4 projects. Tools take projectPath, the
 Work in short, verified steps:
 - Before using an engine class or method you are unsure of, check the installed engine with \`lookup_godot_api\`. Write Godot 4 APIs, not Godot 3 names (CharacterBody2D, not KinematicBody2D).
 - Edit scenes with the scene tools (\`create_scene\`, \`add_node\`, \`modify_scene_node\`) rather than writing .tscn text by hand; they keep resource IDs and UIDs valid.
-- After writing GDScript, run \`validate_scripts\`. Run \`get_project_diagnostics\` for a project-wide check and \`run_project_tests\` when the project has tests.
+- After writing GDScript, run \`validate_scripts\`; after changing C#, run \`dotnet_build\` for compiler errors. Run \`get_project_diagnostics\` for a project-wide check and \`run_project_tests\` when the project has tests.
 - To see the game, start it with \`run_project\`, then use the game_* tools (\`game_screenshot\`, \`game_click\`, \`game_get_scene_tree\`); they need that running game. Read output with \`get_debug_output\` and stop with \`stop_project\`.`;
 
 const COMPACT = `This server is in compact mode: call \`godot_catalog\` to list operations or show their parameters, then run one with \`godot_call\` (op plus params). Every operation named below is an op for \`godot_call\`.`;

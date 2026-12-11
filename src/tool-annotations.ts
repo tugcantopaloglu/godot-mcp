@@ -37,7 +37,7 @@ export const READ_ONLY: ReadonlySet<string> = new Set([
 /** Tools that create things or start processes but never overwrite or delete existing work. */
 export const ADDITIVE: ReadonlySet<string> = new Set([
   'launch_editor', 'run_project', 'stop_project', 'import_project_assets', 'run_project_tests',
-  'get_project_diagnostics', 'create_project', 'create_directory', 'add_node',
+  'get_project_diagnostics', 'create_project', 'create_directory', 'add_node', 'dotnet_build',
 ]);
 
 /** Tools that can overwrite or delete project files, or reach outside the project. */
@@ -64,12 +64,14 @@ const IDEMPOTENT_WRITES: ReadonlySet<string> = new Set([
   'stop_project', 'import_project_assets', 'get_project_diagnostics', 'create_directory', 'modify_scene_node',
   'modify_project_settings', 'write_file', 'delete_file', 'set_main_scene', 'update_project_uids',
   'game_set_property', 'game_pause', 'game_time_scale', 'game_window', 'game_process_mode', 'game_world_settings',
-  'game_render_settings',
+  'game_render_settings', 'dotnet_build',
 ]);
 
 /** Tools that can talk to machines other than this one. */
 const OPEN_WORLD: ReadonlySet<string> = new Set([
   'game_eval', 'game_http_request', 'game_websocket', 'game_multiplayer', 'game_rpc',
+  // Restores NuGet packages.
+  'dotnet_build',
 ]);
 
 export function isClassified(name: string): boolean {

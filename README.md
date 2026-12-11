@@ -8,7 +8,7 @@
 [![](https://img.shields.io/badge/TypeScript-3178C6?style=flat&logo=typescript&logoColor=white 'TypeScript')](https://www.typescriptlang.org/)
 [![](https://img.shields.io/badge/License-MIT-red.svg 'MIT License')](https://opensource.org/licenses/MIT)
 
-A comprehensive [Model Context Protocol](https://modelcontextprotocol.io/introduction) (MCP) server that gives AI assistants **full control** over the Godot game engine. **162 tools** spanning networking, 3D/2D rendering, UI controls, audio effects, animation trees, file I/O, runtime code execution, property inspection, scene manipulation, signal management, physics, project creation, and more.
+A comprehensive [Model Context Protocol](https://modelcontextprotocol.io/introduction) (MCP) server that gives AI assistants **full control** over the Godot game engine. **163 tools** spanning networking, 3D/2D rendering, UI controls, audio effects, animation trees, file I/O, runtime code execution, property inspection, scene manipulation, signal management, physics, project creation, and more.
 
 ## Acknowledgments
 
@@ -16,13 +16,14 @@ This project is built upon and extends [godot-mcp](https://github.com/Coding-Sol
 
 ## What's New (Improvements Over Original)
 
-The original godot-mcp provided 20 tools for basic project management and scene creation. This fork extends it to **162 tools** with the following major additions:
+The original godot-mcp provided 20 tools for basic project management and scene creation. This fork extends it to **163 tools** with the following major additions:
 
 ### Unreleased
 
 - `add_node` can place a linked scene instance with per-instance property overrides. `rename_file` can preview a move, carry its UID and update static references.
 - `get_project_diagnostics` accepts targeted scene paths. Script validation processes large projects in batches. Runtime signal waits return their arguments, and UI inspection respects parent visibility.
 - Every tool carries MCP annotations: whether it is read-only, can overwrite or delete work, is safe to repeat, or reaches other machines. Clients use them to run read-only calls in parallel and to decide what needs confirmation. Only hints that differ from the spec defaults are sent, which adds about 10 KB to the full tool list.
+- `dotnet_build` builds a C# project with the .NET SDK and returns compiler errors and warnings with file, line, column and code. It names a missing SDK before running MSBuild.
 - The server sends instructions with the initialize result: check APIs with `lookup_godot_api`, edit scenes with the scene tools, validate after writing scripts, and run the game before using `game_*` tools. Clients that defer tool definitions show these before any schema.
 
 ### New in 3.4
@@ -124,6 +125,7 @@ For local exports, install the export templates matching your engine in Godot's
 ### .NET / C# Support
 - **`create_project`** with `dotnet: true` - Scaffold a Godot .NET project (`.csproj` with the `Godot.NET.Sdk` version and .NET target framework matched to your Godot version, plus the `"C#"` feature flag)
 - **`create_csharp_script`** - Generate an idiomatic C# script (partial class, correct `_Ready`/`_Process` override signatures); the class name is kept in sync with the file name so Godot can attach it
+- **`dotnet_build`** - Build the project's solution or `.csproj` with the .NET SDK, without starting Godot, and return `{ success, errorCount, warningCount, diagnostics: [{ file, line, column, severity, code, message }] }` with errors first. It checks first that the installed SDK can build the project's target framework (.NET 10 for Godot 4.8)
 - **`get_project_info`** reports an `isDotnet` field
 
 ### GDScript Diagnostics
@@ -246,7 +248,7 @@ For local exports, install the export templates matching your engine in Godot's
 - **PackedArray serialization** - Proper JSON arrays instead of string fallback
 - **Graceful error handling** - Scene read fallback to raw .tscn text on missing dependencies
 
-## All 162 Tools
+## All 163 Tools
 
 ### Project Management (9 tools)
 | Tool | Description |
@@ -370,11 +372,12 @@ For local exports, install the export templates matching your engine in Godot's
 | `game_input_state` | Query pressed keys, mouse position, connected pads |
 | `game_input_action` | Manage runtime InputMap actions and strength |
 
-### Project Creation (5 tools)
+### Project Creation (6 tools)
 | Tool | Description |
 |------|-------------|
 | `create_project` | Create a new Godot project (supports `dotnet: true` for C#) |
 | `create_csharp_script` | Create a C# script in a Godot .NET project |
+| `dotnet_build` | Build a C# project and return compiler errors and warnings as data |
 | `manage_autoloads` | Add, remove, or list autoloads |
 | `manage_input_map` | Add, remove, or list input actions |
 | `manage_export_presets` | Create or modify export presets |
@@ -512,7 +515,7 @@ For local exports, install the export templates matching your engine in Godot's
 ## Requirements
 
 - [Godot Engine](https://godotengine.org/download) 4.4 or later. The current integration target is Godot 4.8 stable.
-- (Optional) [.NET SDK](https://dotnet.microsoft.com/download) 10.0+ for Godot 4.8 (8.0+ for Godot 4.4 to 4.7) and the Godot .NET (C#) build, only if you use `create_project`'s `dotnet: true` flag or `create_csharp_script`
+- (Optional) [.NET SDK](https://dotnet.microsoft.com/download) 10.0+ for Godot 4.8 (8.0+ for Godot 4.4 to 4.7) and the Godot .NET (C#) build, only if you use `create_project`'s `dotnet: true` flag, `create_csharp_script` or `dotnet_build`
 - [Node.js](https://nodejs.org/) >= 18.0.0
 - An AI assistant that supports MCP (Claude Code, Cline, Cursor, etc.)
 
