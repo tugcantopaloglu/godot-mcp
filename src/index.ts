@@ -22,9 +22,15 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
   CallToolRequestSchema,
+  CompleteRequestSchema,
   ErrorCode,
+  GetPromptRequestSchema,
+  ListPromptsRequestSchema,
+  ListResourcesRequestSchema,
+  ListResourceTemplatesRequestSchema,
   ListToolsRequestSchema,
   McpError,
+  ReadResourceRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import { isPathWithinAllowedRoots, isPathWithinRoot, resolveProjectFile, validateToolPaths } from './security.js';
 import { appendBoundedLines, readLogPage } from './logs.js';
@@ -44,6 +50,8 @@ import { tmpdir } from 'os';
 import { CALL_TOOL, CATALOG_TOOL, COMPACT_TOOLS, ToolCatalog, parseToolMode, type ToolMode } from './tool-catalog.js';
 import { annotateTools } from './tool-annotations.js';
 import { serverInstructions } from './server-instructions.js';
+import { getPrompt, listPrompts } from './prompts.js';
+import { completeResourceArgument, listResources, listResourceTemplates, readResource } from './resources.js';
 
 import {
   PARAMETER_MAPPINGS,
@@ -281,6 +289,9 @@ export class GodotServer {
       {
         capabilities: {
           tools: {},
+          resources: {},
+          prompts: {},
+          completions: {},
         },
         instructions: serverInstructions(this.toolMode),
       }
@@ -3675,6 +3686,29 @@ export class GodotServer {
     this.server.setRequestHandler(ListToolsRequestSchema, async () => ({
       tools: this.toolMode === 'compact' ? COMPACT_TOOLS : tools,
     }));
+
+    // Resources and prompts: context and workflows the user picks by name in the client.
+    const engine = async () => {
+      if (!this.godotPath) await this.detectGodotPath();
+      if (!this.godotPath) throw new McpError(ErrorCode.InternalError, 'Could not find a valid Godot executable path.');
+      return this.engineExecutable();
+    };
+    this.server.setRequestHandler(ListResourcesRequestSchema, async () => ({ resources: listResources() }));
+    this.server.setRequestHandler(ListResourceTemplatesRequestSchema, async () => ({ resourceTemplates: listResourceTemplates() }));
+    this.server.setRequestHandler(ReadResourceRequestSchema, async request => readResource(request.params.uri, this.toolMode, engine));
+    this.server.setRequestHandler(ListPromptsRequestSchema, async () => ({ prompts: listPrompts() }));
+    this.server.setRequestHandler(GetPromptRequestSchema, async request => {
+      try {
+        return getPrompt(request.params.name, request.params.arguments, this.toolMode);
+      } catch (error: unknown) {
+        throw new McpError(ErrorCode.InvalidParams, error instanceof Error ? error.message : String(error));
+      }
+    });
+    this.server.setRequestHandler(CompleteRequestSchema, async request => {
+      const { ref, argument } = request.params;
+      if (ref.type === 'ref/resource') return completeResourceArgument(ref.uri, argument.name, argument.value, engine);
+      return { completion: { values: [], hasMore: false } };
+    });
 
     // Handle tool calls. The two compact tools and the operation names are accepted in both modes.
     this.server.setRequestHandler(CallToolRequestSchema, async (request) => {

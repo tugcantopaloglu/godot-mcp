@@ -27,6 +27,7 @@ The original godot-mcp provided 20 tools for basic project management and scene 
 - `batch_scene_operations` runs up to 50 scene and resource edits in one Godot launch instead of one launch each. Each edit sees the files written by the ones before it, so a batch can create a scene and then instance it elsewhere. All entries are checked before Godot starts, and the result reports each edit as `ok`, `failed` or `not_run`.
 - `capture_movie` records a run with Godot's Movie Maker at a fixed frame rate, so game time follows the frame count instead of the machine's speed. It writes a PNG per frame (plus a WAV of the audio) or an MJPEG `.avi`, and returns a few frames as images. See [Recording frames](#recording-frames).
 - `gdscript_lsp` asks Godot's GDScript language server for a symbol's definition, references or hover documentation, or a script's outline. `gdscript_rename` renames a symbol in every script that uses it, previewing the edits until `apply` is true and listing mentions the language server could not resolve. See [GDScript code intelligence](#gdscript-code-intelligence).
+- MCP prompts for common workflows (`implement_feature`, `fix_errors`, `review_scene`, `rename_symbol`, `check_motion`) and resources for the workflow guide and engine class references (`godot://api/{className}`, with class name completion). See [Prompts and Resources](#prompts-and-resources).
 - The server sends instructions with the initialize result: check APIs with `lookup_godot_api`, edit scenes with the scene tools, validate after writing scripts, and run the game before using `game_*` tools. Clients that defer tool definitions show these before any schema.
 
 ### New in 3.4
@@ -675,6 +676,27 @@ These apply in both modes:
   in bounded pages. See [Running and diagnosing a game](#running-and-diagnosing-a-game).
 - `read_file` accepts `startLine` and `lineCount`, and `search_project_text` returns
   matching lines only, so a model does not need to read whole files.
+
+## Prompts and Resources
+
+The server also offers MCP prompts and resources, which clients show as commands and
+attachments (in Claude Code, prompts are slash commands such as
+`/mcp__godot__fix_errors` and resources are `@` mentions).
+
+| Prompt | Arguments | What it does |
+|--------|-----------|--------------|
+| `implement_feature` | `projectPath`, `feature` | Reads the project, checks APIs, edits scenes and scripts, validates, then runs the game to verify |
+| `fix_errors` | `projectPath`, `details` (optional) | Collects diagnostics, traces each error with `gdscript_lsp`, fixes it and checks again |
+| `review_scene` | `projectPath`, `scenePath` | Reports structural, dependency, script and signal problems in one scene without changing it |
+| `rename_symbol` | `projectPath`, `scriptPath`, `symbol`, `newName` | Previews a `gdscript_rename`, reviews the mentions it cannot resolve, applies and validates |
+| `check_motion` | `projectPath`, `expectation`, `scenePath` (optional) | Records frames with `capture_movie` and checks movement or animation against the expectation |
+
+| Resource | Content |
+|----------|---------|
+| `godot://guide/workflow` | The workflow guide the server sends as its instructions, for clients that do not show them |
+| `godot://api/{className}` | The installed engine's reference for one class: inheritance, description, properties, methods and signals. Clients can complete class names. |
+
+In compact mode, prompts name operations for `godot_call` instead of tools.
 
 ## Runtime Tools Setup
 

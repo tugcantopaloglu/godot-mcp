@@ -341,3 +341,62 @@ export async function lookupGodotApi(executable: string, options: GodotApiLookup
   });
   return { engineVersion: index.engineVersion, query, className, kind, totalMatches: matches.length, truncated: matches.length > limit, results };
 }
+
+const maxReferenceLength = 60_000;
+
+/** The first sentence of a description, for one-line member summaries. */
+function summary(text: string | undefined): string {
+  if (!text) return '';
+  const flat = text.replace(/\s+/g, ' ').trim();
+  const sentence = /^(.+?[.!?])(?:\s|$)/.exec(flat)?.[1] ?? flat;
+  return clip(sentence, 240);
+}
+
+/**
+ * A Markdown reference for one class: its inheritance chain, description and the members it
+ * declares. Inherited members are documented under each parent class.
+ */
+export async function godotClassReference(executable: string, className: string): Promise<{ engineVersion: string; name: string; markdown: string }> {
+  const requested = lookupText(className, 'className', 128);
+  const index = await loadIndex(executable);
+  const entry = index.classes.get(requested.toLowerCase());
+  if (!entry) throw new Error(`Godot ${index.engineVersion} has no class named ${requested}.`);
+  const detail = entry.detail.symbol;
+  const chain: string[] = [];
+  for (let parent = detail.inherits; parent && chain.length < 64; parent = index.classes.get(parent.toLowerCase())?.detail.symbol.inherits) {
+    chain.push(parent);
+  }
+  const lines = [`# ${detail.name}`, '', `From ${index.engineVersion}.`];
+  if (chain.length) lines.push(`Inherits: ${chain.join(' < ')}.`);
+  if (detail.apiType === 'builtin') lines.push('A built-in Variant type.');
+  else if (detail.isInstantiable === false) lines.push('Not instantiable from scripts.');
+  if (detail.briefDescription) lines.push('', detail.briefDescription);
+  if (detail.description && detail.description !== detail.briefDescription) lines.push('', clip(detail.description, 4000));
+  const sections = [['property', 'Properties'], ['method', 'Methods'], ['signal', 'Signals']] as const;
+  for (const [kind, title] of sections) {
+    const members = entry.members.filter(member => member.symbol.kind === kind)
+      .sort((a, b) => a.symbol.name.localeCompare(b.symbol.name, 'en'));
+    if (!members.length) continue;
+    lines.push('', `## ${title}`, '');
+    for (const { symbol } of members) {
+      const note = summary(symbol.description);
+      lines.push(`- \`${symbol.signature}\`${symbol.isVirtual ? ' (virtual)' : ''}${note ? ` - ${note}` : ''}`);
+    }
+  }
+  if (chain.length) lines.push('', `Inherited members: see godot://api/${chain[0]}.`);
+  let markdown = lines.join('\n');
+  if (markdown.length > maxReferenceLength) {
+    markdown = `${clip(markdown, maxReferenceLength)}\n\nThe reference was cut short. Use lookup_godot_api with className ${detail.name} for single members.`;
+  }
+  return { engineVersion: index.engineVersion, name: detail.name, markdown };
+}
+
+/** Class names that start with a prefix, for completing godot://api/{className}. */
+export async function godotClassNames(executable: string, prefix: string, limit = 100): Promise<string[]> {
+  const index = await loadIndex(executable);
+  const start = prefix.toLowerCase();
+  return [...index.classes.values()].map(entry => entry.detail.symbol.name)
+    .filter(name => name.toLowerCase().startsWith(start))
+    .sort((a, b) => a.length - b.length || a.localeCompare(b, 'en'))
+    .slice(0, limit);
+}
